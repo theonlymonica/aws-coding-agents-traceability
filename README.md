@@ -246,7 +246,7 @@ spiffe://<account>.aws.internal/<Region>/bedrock-agentcore/runtime/<runtime name
 | --- | --- |
 | Provider | `default` of the account: account scope, scheme SPIFFE, trust domain `<account>.aws.internal`, no X.509 signer and no AWS Private CA. `make runtime-identity` makes it ([infra/workload_identity.py](infra/workload_identity.py)): AWS CloudFormation has no resource type for a provider or a template. The scheme, the name and the trust domain of a provider cannot change |
 | Template | `agentfarm-runtime-sessions`, from the AWS definition `runtime/account-provider-session:1`. Its attestation policy names the agent runtimes of the system (`RuntimeName`): AgentCore gets no identity from this template for a different agent runtime of the account |
-| Agent runtime | `agentfarm_runtime_<agent>`, with the property `WorkloadIdentityTemplateArn`. An agent runtime gets a template only when it is created |
+| Agent runtime | `agentfarm_runtime_<agent>`, with the property `WorkloadIdentityTemplateArn`. An agent runtime gets a template when it is created: an agent runtime without a template cannot get one later, and an agent runtime with a template can change to a different one (`UpdateAgentRuntime`) |
 | Agent | [agent/workload_identity.py](agent/workload_identity.py). AgentCore puts an encrypted context in a header of every request. The AgentCore SDK exchanges it for credentials of the execution role that have the identity, and puts them in the default credential chain of the AWS SDK. The microVM also keeps the credentials of the role without the identity |
 | Execution role | The JWT, the model and the workspace only with an identity of its own agent runtime, from the provider of the account and from the template of the system: the conditions `aws:OriginIdentity/Issuer`, `aws:OriginIdentity/WorkloadIdentityTemplateArn` and `aws:OriginIdentity/Subject`. No tag. The credentials without the identity get none of the three |
 | JWT | `GetWebIdentityToken` without tags. AWS STS writes the identity in the claim `origin_identity` of its namespace, and `sub` is the execution role. The agent selects no value of the JWT |
@@ -919,7 +919,8 @@ when the gateway invokes the broker: the CloudTrail event of the invocation has 
 receives the same fields with and without it. AgentCore Gateway can send a JWT-SVID with its identity to
 a target as its credential, for MCP server, OpenAPI, AgentCore Runtime and HTTP targets
 (documentation); for a Lambda target the API refuses it (`Lambda target only supports GATEWAY_IAM_ROLE
-credential provider type`). A gateway gets a template only when it is created. The gateway of the
+credential provider type`). A gateway gets an identity only when it is created, and it can change to a different template
+later (`UpdateGateway`). The gateway of the
 system has no template: the role of the gateway and the gateway ID that the broker receives already
 name the gateway.
 

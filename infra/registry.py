@@ -20,6 +20,7 @@ AGENTS = {
 KMS_APP_KEY_AGENTS: list[str] = ["agent-alpha", "agent-beta"]
 
 # The agents whose agent runtime has an identity of IAM agent and workload identity (preview): one identity for
-# each runtime session, from the template of the system (infra/workload_identity.py). AgentCore Runtime sets a
-# template only when it makes an agent runtime: an agent that enters or leaves this list gets a new agent runtime.
+# each runtime session, from the template of the system (infra/workload_identity.py). An agent runtime that
+# was made without a template cannot get one later, and a template cannot be removed: an agent that enters or
+# leaves this list gets a new agent runtime.
 WORKLOAD_IDENTITY_AGENTS: list[str] = ["agent-beta"]

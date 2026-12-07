@@ -80,7 +80,7 @@ def workload_identity_domain(account: str) -> str:
 
 def runtime_name(agent_id: str, workload_identity: bool) -> str:
     """The name of the agent runtime of an agent: letters, digits and underscores. The name is a part of the
-    identity of a session. An agent runtime gets a workload identity template only when it is made, so the agent
+    identity of a session. An agent runtime that was made without a workload identity template cannot get one later, so the agent
     runtime of an agent with an identity has a name of its own."""
     return (f"{RUNTIME_PREFIX}-{agent_id}" if workload_identity else f"agentfarm-{agent_id}").replace("-", "_")
 

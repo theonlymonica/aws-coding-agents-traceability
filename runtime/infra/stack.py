@@ -290,8 +290,8 @@ class RuntimeStack(Stack):
         # session. A gateway has one issuer, so the trial has a gateway of its own: its JWT authorizer has the keys
         # of the provider. The interceptor, the broker and the tools are the same. The gateway has an identity too
         # (its template): the sessions of its role have it when the gateway invokes the interceptor and the broker.
-        # AgentCore Gateway sets a template only when it makes a gateway, and the CDK has no property for the
-        # template yet. Only with RUNTIME_IDENTITY_JWT_SVID=true: the system does not use a JWT-SVID.
+        # A gateway gets an identity only when it is made (it can change to a different template later), and the
+        # CDK has no property for the template yet. Only with RUNTIME_IDENTITY_JWT_SVID=true: the system does not use a JWT-SVID.
         identity_gateway = None
         if workload_identity and workload_identity_agents and workload_identity_jwt_svid:
             identity_gateway = G(
@@ -423,8 +423,8 @@ class RuntimeStack(Stack):
             runtimes[agent_id] = runtime
             # IAM agent and workload identity (preview): AgentCore attests the runtime name, the runtime ID and the
             # runtime session ID of every request, and AWS STS adds the identity of the template to the session of
-            # the execution role. The CDK has no property for the template yet. AgentCore Runtime sets a template
-            # only when it makes an agent runtime.
+            # the execution role. The CDK has no property for the template yet. An agent runtime that was made
+            # without a template cannot get one later.
             if with_identity:
                 runtime.add_property_override("WorkloadIdentityTemplateArn", workload_identity["template_arn"])
             # The JWT of a session, for the runtime sessions of this agent runtime only. A different agent runtime
