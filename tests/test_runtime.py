@@ -19,13 +19,18 @@ import time
 import uuid
 from contextlib import redirect_stdout
 
-from tests.local import ACCOUNT, IDENTITY_SETTINGS, REGION, REPOSITORIES, SESSION_ID, LocalKeys, claims, package, report, save, signed
+from tests.local import ACCOUNT, IDENTITY_SETTINGS, OTHER_KEY, REGION, REPOSITORIES, SESSION_ID, LocalKeys, claims, package, report, save, signed
 
 ROLE = f"arn:aws:iam::{ACCOUNT}:role/agentfarm-runtime-exec-"
 BROKER_SETTINGS = {
     **IDENTITY_SETTINGS, "token_role_prefix": "agentfarm-runtime-exec-",
     "agent_role_arn": f"arn:aws:iam::{ACCOUNT}:role/agentfarm-runtime-agent", "stack_prefix": "agentfarm-",
     "session_table": "agentfarm-runtime-sessions", "github_owner": "example-owner",
+    # IAM agent and workload identity: agent-alpha has an agent runtime with an identity.
+    "workload_identity": {"issuer": "https://identity.test.example", "trust_domain": f"{ACCOUNT}.aws.internal",
+                          "provider_arn": f"arn:aws:iam::{ACCOUNT}:workload-identity-provider/default",
+                          "identity_prefix": f"spiffe://{ACCOUNT}.aws.internal/{REGION}/bedrock-agentcore/runtime/",
+                          "runtimes": {"agentfarm_runtime_agent_gamma": "agent-gamma"}},
 }
 package(["broker/handler.py", "broker/github.py", "shared/identity.py"], BROKER_SETTINGS)
 
@@ -33,6 +38,7 @@ import handler as broker  # noqa: E402
 import identity  # noqa: E402
 
 identity._jwks = LocalKeys()
+identity._identity_jwks = LocalKeys()
 
 STARTER_SETTINGS = {"region": REGION, "agents": {"agent-alpha": ["greeting-service", "feature-flags"],
                                                  "agent-gamma": ["greeting-service"]},
@@ -136,6 +142,97 @@ def run() -> list[dict]:
         passed = passed and key == {"session": {"S": f"agent-alpha/{SESSION_ID}"}} and table.requests[0]["ConsistentRead"]
         record("session table", name, passed, f"{outcome}; key of the request: {json.dumps(key)}")
 
+    # ---- The broker: a token with the identity of a runtime session (IAM agent and
+    # workload identity). agent-gamma has an agent runtime with an identity; agent-alpha has not.
+    runtime_id = "agentfarm_runtime_agent_gamma-0123456789"
+    prefix = BROKER_SETTINGS["workload_identity"]["identity_prefix"]
+
+    def svid(subject: str, **changes) -> dict:
+        token = {"iss": "https://identity.test.example", "aud": "agentfarm-gateway", "sub": subject, "iat": now,
+                 "exp": now + 300, "jti": str(uuid.uuid4()), **changes}
+        return {name: value for name, value in token.items() if value is not None}
+    own = f"{prefix}agentfarm_runtime_agent_gamma/{runtime_id}/{SESSION_ID}"
+
+    def with_identity(subject: str, sub: str = f"{ROLE}agent-gamma", issuer: str = BROKER_SETTINGS["workload_identity"]["provider_arn"],
+                      tags: dict | None = None) -> dict:
+        token = claims(sub=sub)
+        token["https://sts.amazonaws.com/"] = {
+            "origin_identity": {"subject_type": "workload", "subject": subject, "issuer": issuer},
+            **({"request_tags": tags} if tags else {})}
+        return token
+    # The cases of a JWT-SVID have the setting of the trial of the JWT-SVID: without it, no JWT-SVID is accepted.
+    identity.JWT_SVID = True
+    for name, token, expected in [
+        ("a JWT-SVID of a runtime session of the agent runtime of an agent", signed(svid(own)), None),
+        ("a JWT-SVID with a signature of a different key", signed(svid(own), OTHER_KEY), "invalid token"),
+        ("a JWT-SVID for a different audience", signed(svid(own, aud="agentfarm-other")), "invalid token"),
+        ("a JWT-SVID of an agent runtime that is not an agent runtime of the system",
+         signed(svid(f"{prefix}agentfarm_idp_agent_gamma/agentfarm_idp_agent_gamma-0123456789/{SESSION_ID}")), "agent runtime of an agent"),
+        ("a JWT-SVID of a different trust domain",
+         signed(svid(own.replace(f"{ACCOUNT}.aws.internal", "999999999999.aws.internal"))), "of this system"),
+        ("a JWT-SVID of a different Region", signed(svid(own.replace(REGION, "us-east-1"))), "of this system"),
+        ("a JWT-SVID of an agent runtime, without a session", signed(svid(own.rsplit("/", 1)[0])), "of this system"),
+        ("a JWT-SVID with a session ID that is not a UUID",
+         signed(svid(own.replace(SESSION_ID, "issue-1234-of-the-repository-greeting-service"))), "session ID"),
+        ("a JWT-SVID with a path after the session ID", signed(svid(own + "/x")), "of this system"),
+        ("a JWT of the execution role with the issuer of the JWT-SVIDs",
+         signed(claims(sub=f"{ROLE}agent-gamma", iss="https://identity.test.example")), "of this system"),
+        ("a JWT with tags and the identity of a session as its subject (the issuer of AWS STS)",
+         signed(claims(sub=own)), "sub"),
+        # A JWT of AWS STS that the credentials with the identity requested: the role is the subject, and AWS STS
+        # wrote the identity of the session in the claim `origin_identity`.
+        ("a JWT of the execution role of the agent, with the identity of a session of its agent runtime",
+         signed(with_identity(own)), None),
+        ("a JWT with the identity of a session, and tags that name a different agent and session: the tags have no part",
+         signed(with_identity(own, tags={"agent_id": "agent-alpha", "session_id": str(uuid.uuid4()), "repository": "agentfarm-feature-flags"})), None),
+        ("a JWT with the identity of a session of the agent, requested by a different role",
+         signed(with_identity(own, sub=f"arn:aws:iam::{ACCOUNT}:role/agentfarm-idp-open")), "role of the agent"),
+        ("a JWT with the identity of a session, from a different provider",
+         signed(with_identity(own, issuer=f"arn:aws:iam::{ACCOUNT}:workload-identity-provider/other")), "provider of this system"),
+        ("a JWT with the identity of an agent runtime that is not an agent runtime of the system",
+         signed(with_identity(f"{prefix}agentfarm_idp_agent_gamma/agentfarm_idp_agent_gamma-0123456789/{SESSION_ID}")), "agent runtime of an agent"),
+        ("a JWT with tags of an agent whose agent runtime has an identity, without the identity",
+         signed(claims(sub=f"{ROLE}agent-gamma", agent_id="agent-gamma")), "needs a token with the identity"),
+    ]:
+        try:
+            verified_svid = identity.verified_identity(token)
+            outcome = f"accepted: agent {verified_svid['agent_id']}, session {verified_svid['session_id']}"
+            passed = (expected is None and verified_svid["agent_id"] == "agent-gamma" and verified_svid["session_id"] == SESSION_ID
+                      and verified_svid["agent_runtime_id"] == runtime_id and verified_svid["repository"] is None)
+        except identity.Rejected as rejected:
+            outcome, passed = f"rejected: {rejected}", expected is not None and expected in str(rejected)
+        record("identity of a session", name, passed, outcome)
+    identity.JWT_SVID = False
+    try:
+        identity.verified_identity(signed(svid(own)))
+        outcome, passed = "accepted", False
+    except identity.Rejected as rejected:
+        outcome, passed = f"rejected: {rejected}", True
+    record("identity of a session", "a JWT-SVID, without the setting of the trial of the JWT-SVID", passed, outcome)
+    verified_svid = identity.verified_identity(signed(with_identity(own)))
+    with_runtime = {**active, "agent_runtime_id": {"S": runtime_id}, "repository": {"S": "agentfarm-feature-flags"}}
+    for name, item, expected in [
+        ("a session of the session table, in the agent runtime of the JWT: the repository is the repository of "
+         "the session table", with_runtime, None),
+        ("a session that the session starter started in a different agent runtime",
+         {**with_runtime, "agent_runtime_id": {"S": "agentfarm_runtime_agent_gamma-9999999999"}}, "agent runtime of the session"),
+        ("a session without an agent runtime in the session table", {**active, "repository": {"S": "agentfarm-feature-flags"}},
+         "agent runtime of the session"),
+        ("a session without a repository of the system in the session table",
+         {**with_runtime, "repository": {"S": "agentfarm-other"}}, "no repository"),
+        ("no item: the session starter did not start this session", None, "not in the session table"),
+    ]:
+        broker._sessions = Table(item)
+        checked = dict(verified_svid)
+        try:
+            broker.check_active(checked)
+            outcome, passed = f"accepted: repository {checked['repository']}", expected is None and checked["repository"] == "agentfarm-feature-flags"
+        except identity.Rejected as rejected:
+            outcome, passed = f"rejected: {rejected}", expected is not None and expected in str(rejected)
+        record("identity of a session", f"session table: {name}", passed, outcome)
+    record("identity of a session", "a rejected JWT-SVID: the log has the subject that the token claims, and no decision uses it",
+           identity.unverified_ids(signed(svid(own), OTHER_KEY)) == {"unverified_subject": own}, own)
+
     # ---- The broker: a session ends itself
     table = Table(active)
     broker._sessions = table
@@ -172,6 +269,7 @@ def run() -> list[dict]:
            and [name for name, _ in aws.requests] == ["PutItem", "InvokeAgentRuntime"]
            and item.get("session") == {"S": f"agent-alpha/{session_id}"} and item.get("state") == {"S": "active"}
            and item.get("repository") == {"S": "agentfarm-greeting-service"}
+           and item.get("agent_runtime_id") == {"S": RUNTIME_ARN.rsplit("/", 1)[-1]}
            and int(item["expires_at"]["N"]) - int(item["started_at"]["N"]) == 900
            and put.get("ConditionExpression") == "attribute_not_exists(#session)"
            and invoke.get("runtimeSessionId") == session_id and invoke.get("agentRuntimeArn") == RUNTIME_ARN

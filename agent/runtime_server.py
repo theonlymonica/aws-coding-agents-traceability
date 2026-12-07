@@ -17,6 +17,9 @@ Requests (POST /invocations, JSON with the field `action`):
   status   the state of the work of this session, and the answers of the gateway.
   probe    facts about the session: its identity, the JWT requests that IAM must deny, the Code
            Interpreter sandbox, the network (runtime/tests/run_trial.py).
+  identity the questions about IAM agent and workload identity (identity_probe.py), for an agent runtime
+           that a test invokes directly. A session of the session starter asks them as its work: `work`
+           with the mode `identity`, and the parts of the probe as JSON in `task`.
   ping     which microVM answers.
 
 The work of a session, mode `agent`: an LLM agent (Amazon Bedrock Converse API) with tools. The model
@@ -28,6 +31,13 @@ command in the microVM of the agent, where the credentials of the session are.
 
 The work of a session, mode `scripted`: read the template of the repository, commit one change, open a
 pull request, deploy the stack, wait for the deployment. No model.
+
+An agent runtime with a workload identity template (IAM agent and workload identity) gets, with every
+request, the context of the identity of its runtime session. The server gives it to the AgentCore SDK
+(workload_identity.py): from then on the default credentials of the process are credentials of the
+execution role with the identity of the session, and the requests to the model and to the workspace use
+them. The JWT of such a session has no tags: AWS STS writes the identity of the session in it, and its
+subject is the execution role.
 
 At the end of its work the agent ends the session with the tool `end_session` of the broker.
 
@@ -46,11 +56,14 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import workload_identity   # first: it loads the AgentCore SDK before a client of the AWS SDK exists
+
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 import boxed
+import identity_probe
 import loop
 import packages
 from common import log
@@ -89,7 +102,7 @@ try:
         # before the snapshot: the first request of the box is a request of a session, with its credentials.
         raise BotoCoreError()
     # Short timeouts: the server must answer /ping within 120 seconds of its start.
-    _early_sts = boto3.client("sts", region_name=REGION, endpoint_url=STS_ENDPOINT, config=Config(
+    _early_sts = workload_identity.base_session().client("sts", region_name=REGION, endpoint_url=STS_ENDPOINT, config=Config(
         connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 1}))
     _early_identity = _early_sts.get_caller_identity()["Arn"]
 except (BotoCoreError, ClientError) as error:
@@ -152,8 +165,18 @@ def reach(url: str) -> str:
 
 
 def session_token(session_id: str, repository: str) -> str:
-    """A JWT for one request of this session. A boto3 session of this call has the credentials of the session."""
-    sts = boto3.Session().client("sts", region_name=REGION, endpoint_url=STS_ENDPOINT)
+    """A JWT for one request of this session.
+
+    An agent runtime with an identity: a JWT without tags, from the credentials with the identity. AWS STS
+    writes the identity of this runtime session in the JWT, and the request has no value that the agent selects.
+
+    An agent runtime without an identity: a JWT with tags. A session of the AWS SDK of this call has the
+    credentials that the microVM gives to this runtime session, and IAM binds the tags to their context keys."""
+    if workload_identity.ENABLED:
+        sts = workload_identity.session().client("sts", region_name=REGION, endpoint_url=STS_ENDPOINT)
+        return sts.get_web_identity_token(Audience=[AUDIENCE], SigningAlgorithm="ES384", DurationSeconds=TOKEN_SECONDS,
+                                          TokenType="AWSIdentity")["WebIdentityToken"]
+    sts = workload_identity.base_session().client("sts", region_name=REGION, endpoint_url=STS_ENDPOINT)
     return sts.get_web_identity_token(
         Audience=[AUDIENCE], SigningAlgorithm="ES384", DurationSeconds=TOKEN_SECONDS,
         Tags=[{"Key": "agent_id", "Value": AGENT_ID}, {"Key": "session_id", "Value": session_id},
@@ -444,6 +467,12 @@ def work(session_id: str, repository: str, mode: str, task: str, greeting: str, 
         gateway.connect()
         if mode == "scripted":
             scripted_work(gateway, greeting, parameter_name)
+        elif mode == "identity":   # `task`: the parts of the probe, as JSON
+            parts = json.loads(task or "{}")
+            # `"end": false`: the session stays active until its expiry time, for a test that needs an active session.
+            _work["keep_session"] = parts.get("end") is False
+            _work["identity_probe"] = identity_probe.run(session_id, repository, parts, log)
+            _step("identity_probe", "success", sorted(_work["identity_probe"]))
         else:
             workspace = Workspace(boto3.Session(), REGION, CODE_INTERPRETER_ID)
             agent_work(gateway, workspace, task, issue_number)
@@ -456,8 +485,9 @@ def work(session_id: str, repository: str, mode: str, task: str, greeting: str, 
         if workspace:
             workspace.stop()
         try:   # from this request the broker rejects every JWT of the session
-            status, ended = _broker(gateway, "end_session")
-            _step("end_session", status, ended)
+            if not _work.get("keep_session"):
+                status, ended = _broker(gateway, "end_session")
+                _step("end_session", status, ended)
         except (GatewayError, BotoCoreError, ClientError) as error:
             _step("end_session", "error", type(error).__name__)
     log("work_end", runtime_session_id=session_id, state=_work["state"])
@@ -553,14 +583,16 @@ def sandbox(session) -> dict:
 
 
 def probe(session_id: str | None, headers: dict) -> dict:
-    # A session of boto3 that this request makes: it loads the credentials that this runtime session received.
-    session = boto3.Session()
+    # A session of the AWS SDK that this request makes: it loads the credentials that the microVM gives to this
+    # runtime session.
+    session = workload_identity.base_session()
     sts = session.client("sts", region_name=REGION, endpoint_url=STS_ENDPOINT)
     other_session = str(uuid.uuid4())
     result = {
         "instance": INSTANCE, "process_age_seconds": round(time.time() - STARTED, 1), "hostname": socket.gethostname(),
         "microvm": microvm(),
         "runtime_session_id_header": session_id,
+        "workload_identity": workload_identity.state(),
         "request_header_names": sorted(headers),
         "credential_variable_names": sorted(k for k in os.environ if k.startswith("AWS_")),
         "identity_of_the_session_credentials": outcome(lambda: {"arn": sts.get_caller_identity()["Arn"]}),
@@ -617,14 +649,17 @@ class Agent(BaseHTTPRequestHandler):
         _served.setdefault("first_request_value", str(uuid.uuid4()))
         if session_id not in _served["sessions"]:
             _served["sessions"].append(session_id)
-        log("invocation", action=action, runtime_session_id=session_id, instance=INSTANCE)
+        # The context of the identity of this runtime session, if the agent runtime has a template: before the work.
+        identity = workload_identity.capture(self.headers, session_id)
+        log("invocation", action=action, runtime_session_id=session_id, instance=INSTANCE,
+            identity_credentials=identity["credentials"])
         if action == "work" and isinstance(request, dict):
             repository = request.get("repository")
             if not session_id or not isinstance(repository, str) or _work["state"] != "none":
                 self.answer(409, {"accepted": False, "state": _work["state"],
                                   "reason": "one work for a session, with a session ID and a repository"})
                 return
-            mode = "scripted" if request.get("mode") == "scripted" else "agent"
+            mode = request.get("mode") if request.get("mode") in ("scripted", "identity") else "agent"
             task = str(request.get("task") or "")
             if mode == "agent" and not (task and MODEL_ID and CODE_INTERPRETER_ID):
                 self.answer(400, {"accepted": False, "reason": "the work of an agent needs a task, a model and a workspace"})
@@ -638,14 +673,18 @@ class Agent(BaseHTTPRequestHandler):
                              args=(session_id, repository, mode, task, greeting, issue_number, parameter_name)).start()
             self.answer(200, {"accepted": True, "runtime_session_id": session_id, "repository": repository, "mode": mode})
         elif action == "status":
-            self.answer(200, {"runtime_session_id_header": session_id, **_work, "microvm": microvm()})
+            self.answer(200, {"runtime_session_id_header": session_id, **_work, "microvm": microvm(),
+                              "workload_identity": identity})
+        elif action == "identity" and isinstance(request, dict):
+            parameters = request.get("parameters") if isinstance(request.get("parameters"), dict) else {}
+            self.answer(200, identity_probe.run(session_id, str(request.get("repository") or REPOSITORY), parameters, log))
         elif action == "probe":
             self.answer(200, probe(session_id, headers))
         elif action == "ping":
             self.answer(200, {"instance": INSTANCE, "runtime_session_id_header": session_id,
                               "process_age_seconds": round(time.time() - STARTED, 1), "microvm": microvm()})
         else:
-            self.answer(400, {"error": "unknown_action", "actions": ["work", "status", "probe", "ping"]})
+            self.answer(400, {"error": "unknown_action", "actions": ["work", "status", "probe", "identity", "ping"]})
 
     def log_message(self, *arguments) -> None:   # no access log of the standard library
         pass

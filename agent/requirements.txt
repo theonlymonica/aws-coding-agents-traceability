@@ -1,1 +1,4 @@
-boto3==1.44.0
+boto3==1.44.19
+# The AgentCore SDK: the credentials with the identity of a runtime session (workload_identity.py). One exact
+# version: the agent calls two functions of the SDK that have no public name.
+bedrock-agentcore==1.30.0

@@ -49,10 +49,40 @@ GITHUB_ROLE_PREFIX = "agentfarm-github-"
 GITHUB_DEPLOY_ROLE_PREFIX = "agentfarm-deploy-"
 LIVE_ENVIRONMENT_PREFIX = "live-"
 GITHUB_OIDC_HOST = "token.actions.githubusercontent.com"
+# IAM agent and workload identity (preview) for the agents of the list WORKLOAD_IDENTITY_AGENTS (infra/registry.py).
+# The workload identity provider is a resource of the account, not of a stack: a person makes it one time
+# (infra/workload_identity.py). Its name and its trust domain are the ones that the consoles of IAM and of
+# AgentCore use for the provider of an account, so the account has one provider for every system in it. The scheme,
+# the name and the trust domain of a provider cannot change.
+WORKLOAD_IDENTITY_PROVIDER = "default"
+# The template of the agent runtimes: one identity for each runtime session,
+#   spiffe://<account>.aws.internal/<Region>/bedrock-agentcore/runtime/<runtime name>/<runtime ID>/<session ID>
+WORKLOAD_IDENTITY_TEMPLATE = "agentfarm-runtime-sessions"
+WORKLOAD_IDENTITY_DEFINITION = ("arn:aws:iam::aws:workload-identity-template-definition/"
+                                "bedrock-agentcore.amazonaws.com/runtime/account-provider-session:1")
+# The template of the gateway of the sessions with an identity: one identity for the gateway,
+#   spiffe://<account>.aws.internal/<Region>/bedrock-agentcore/gateway/<gateway name>/<gateway ID>
+WORKLOAD_IDENTITY_GATEWAY_TEMPLATE = "agentfarm-runtime-gateways"
+# The gateway of the trial of the JWT-SVID: its name is in the attestation policy of the template of the gateways.
+WORKLOAD_IDENTITY_GATEWAY = f"{RUNTIME_PREFIX}-identity-gateway"
+WORKLOAD_IDENTITY_GATEWAY_DEFINITION = ("arn:aws:iam::aws:workload-identity-template-definition/"
+                                        "bedrock-agentcore.amazonaws.com/gateway/account-provider-default:1")
 RUNTIME_SESSION_SECONDS = 3600   # a session expires this time after its start, if it did not end before
 
 SIGNING_STACK = "AgentFarmSigning"
 RUNTIME_STACK = "AgentFarmRuntime"
+
+
+def workload_identity_domain(account: str) -> str:
+    """The trust domain of the workload identity provider of an account."""
+    return f"{account}.aws.internal"
+
+
+def runtime_name(agent_id: str, workload_identity: bool) -> str:
+    """The name of the agent runtime of an agent: letters, digits and underscores. The name is a part of the
+    identity of a session. An agent runtime gets a workload identity template only when it is made, so the agent
+    runtime of an agent with an identity has a name of its own."""
+    return (f"{RUNTIME_PREFIX}-{agent_id}" if workload_identity else f"agentfarm-{agent_id}").replace("-", "_")
 
 
 def role_arn(account: str, name: str) -> str:

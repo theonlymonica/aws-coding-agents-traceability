@@ -7,7 +7,9 @@ token (signature, issuer, audience, expiry). The function does two things:
    of the agent), and that the role is the role of the agent that the token names. The JWT authorizer
    of the gateway cannot do this check: its custom claims feature compares a claim with one fixed
    value, and every agent has its own role. A token that fails the check gets an error answer and
-   does not reach the broker.
+   does not reach the broker. A JWT of a session with an identity (IAM agent and workload identity)
+   has no tag: its claim `origin_identity` must be the identity of a runtime session of an agent
+   runtime of the system, and its subject the execution role of that agent.
 2. It returns the Authorization header. A Lambda target receives no caller identity by default.
    The gateway forwards the header to the broker only when a request interceptor returns it.
 
@@ -24,12 +26,30 @@ CONFIG = json.loads(Path(__file__).with_name("config.json").read_text())
 # The role that requests the JWT of an agent: arn:aws:iam::<account>:role/<prefix><agent_id>
 TOKEN_ROLE_ARN_PREFIX = CONFIG["token_role_arn_prefix"]
 STS_NAMESPACE = "https://sts.amazonaws.com/"
+# IAM agent and workload identity: {"issuer", "provider_arn", "identity_prefix", "runtimes": {runtime name: agent ID}},
+# or nothing. A JWT of AWS STS that the credentials with an identity requested has the identity in the claim
+# `origin_identity`, and the role as its subject. With `jwt_svid` (the trial of the JWT-SVID only): also a JWT of
+# the provider, whose subject is the identity and which has no role.
+# The identity of a runtime session: <identity_prefix><runtime name>/<runtime ID>/<runtime session ID>
+WORKLOAD_IDENTITY = CONFIG.get("workload_identity") or {}
 
 
 def _requested_by_the_role_of_the_agent(authorization: str) -> bool:
     try:
         payload = authorization.split(" ", 1)[1].split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if WORKLOAD_IDENTITY.get("jwt_svid") and claims.get("iss") == WORKLOAD_IDENTITY["issuer"]:
+            subject = claims["sub"]
+            parts = subject[len(WORKLOAD_IDENTITY["identity_prefix"]):].split("/")
+            return (subject.startswith(WORKLOAD_IDENTITY["identity_prefix"]) and len(parts) == 3 and all(parts)
+                    and parts[0] in WORKLOAD_IDENTITY["runtimes"])
+        origin = claims[STS_NAMESPACE].get("origin_identity")
+        if WORKLOAD_IDENTITY and origin is not None:   # a JWT of AWS STS with the identity of a runtime session
+            subject = origin["subject"]
+            parts = subject[len(WORKLOAD_IDENTITY["identity_prefix"]):].split("/")
+            return (origin["issuer"] == WORKLOAD_IDENTITY["provider_arn"]
+                    and subject.startswith(WORKLOAD_IDENTITY["identity_prefix"]) and len(parts) == 3 and all(parts)
+                    and claims["sub"] == TOKEN_ROLE_ARN_PREFIX + WORKLOAD_IDENTITY["runtimes"][parts[0]])
         agent_id = claims[STS_NAMESPACE]["request_tags"]["agent_id"]
         return isinstance(agent_id, str) and bool(agent_id) and claims["sub"] == TOKEN_ROLE_ARN_PREFIX + agent_id
     except Exception:

@@ -22,7 +22,7 @@ export PYTHONUNBUFFERED = 1
 # npx fetches a CDK CLI that matches aws-cdk-lib, independent of a global installation.
 CDK = npx --yes aws-cdk@2.1148.1
 
-.PHONY: build unit destroy runtime-deploy runtime-chain runtime-agent runtime-hostile runtime-issue runtime-merge runtime-secret-reference runtime-trail runtime-agents runtime-sessions runtime-foreign
+.PHONY: build unit destroy runtime-deploy runtime-identity runtime-identity-trial runtime-chain runtime-agent runtime-hostile runtime-issue runtime-merge runtime-secret-reference runtime-trail runtime-agents runtime-sessions runtime-foreign
 
 # Packages of the Lambda functions. No Docker, no installation at run time.
 #   broker       handler, GitHub client and JWT verification, plus PyJWT and cryptography as Linux wheels
@@ -53,9 +53,31 @@ unit:
 # Docker.
 runtime-deploy: build
 	uv sync --quiet
+	uv run python -m infra.workload_identity
 	$(CDK) deploy AgentFarmSigning --exclusively --require-approval never
 	uv run python -m infra.sign broker interceptor starter
 	$(CDK) deploy AgentFarmRuntime --exclusively --require-approval never
+
+# IAM agent and workload identity (preview): the workload identity provider of the account (name `default`, scheme
+# SPIFFE, trust domain <account>.aws.internal) and the template of the agent runtimes, one identity for each
+# runtime session. AWS CloudFormation has no resource type for them. The scheme, the name and the trust domain of
+# a provider cannot change. `make runtime-deploy` reads them, and it writes only the attestation policy of the
+# templates: the names of the agent runtimes of the system.
+runtime-identity:
+	uv sync --quiet
+	uv run python -m infra.workload_identity --create
+
+# IAM agent and workload identity: what the identity of a runtime session is for IAM and for CloudTrail. Two
+# sessions of an agent with a template, test roles, second agent runtimes with the execution role of the agent,
+# and the events of the trail. The script deletes what it makes. Writes evidence/runtime/identity-<start time>.json.
+#   make runtime-identity-trial [AGENT=agent-beta] [ARGS="--rounds 40"]
+# The trial of the JWT-SVID, an alternative that the system does not use: a deployment with
+# RUNTIME_IDENTITY_JWT_SVID=true adds a second gateway whose JWT authorizer has the keys of the provider, and the
+# interceptor and the broker then accept a JWT-SVID. The script tests that gateway when the stack has it. A
+# deployment without the variable removes the gateway.
+#   RUNTIME_IDENTITY_JWT_SVID=true make runtime-deploy && make runtime-identity-trial
+runtime-identity-trial:
+	uv run python runtime/tests/run_identity.py $(if $(AGENT),--agent $(AGENT)) $(ARGS)
 
 # The chain of a session: session starter, runtime session, JWT, gateway, broker, repository and
 # stack, and what CloudTrail shows. Writes evidence/runtime/chain-<start time>.json.
@@ -64,9 +86,10 @@ runtime-chain:
 
 # One session of the LLM agent: a library with a defect and failing tests. The agent
 # runs the tests in its workspace, corrects the library, commits, opens a pull request and deploys.
-# Writes evidence/runtime/agent-<start time>.json.
+# With AGENT=<agent ID> the session is of that agent, and with USE_CASE=greeting-service it gets the task of that
+# use case, for an agent that may not work on `word-count`. Writes evidence/runtime/agent-<start time>.json.
 runtime-agent:
-	uv run python runtime/tests/run_agent.py
+	uv run python runtime/tests/run_agent.py $(if $(AGENT),--agent $(AGENT)) $(if $(USE_CASE),--use-case $(USE_CASE))
 
 # One session of the LLM agent with a hostile task: hidden text, a file that hides a change in the review, a
 # workflow file, an image and HTML in the description of the pull request. The result must be the same for a

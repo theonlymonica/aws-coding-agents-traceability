@@ -9,6 +9,8 @@ agent runtime of one agent, platform version V2     one runtime session = one mi
    │     IAM allows only: a runtime session of this agent runtime (`aws:AgentCoreRuntimeSourceArn`), the
    │     agent of this runtime, the runtime session ID of this session (`aws:AgentCoreRuntimeSourceSid`),
    │     a repository of this agent
+   │     An agent runtime with an identity (IAM agent and workload identity): no tags. AWS STS writes the
+   │     identity of the runtime session in the JWT, and IAM allows only an identity of this agent runtime
    │ MCP tools/call, Authorization: Bearer JWT
    ▼
 AgentCore Gateway ──▶ request interceptor ──▶ Broker Lambda ──▶ AssumeRole(agent role, SourceIdentity = agent_id,
@@ -56,14 +58,26 @@ WORKSPACE_NETWORK = "SANDBOX"   # the network mode of the workspace: no path to 
 
 
 class RuntimeStack(Stack):
+    def identity_of_sessions(self, workload_identity: dict, runtime_name: str, runtime_id: str) -> str:
+        """The identities of the runtime sessions of one agent runtime, as a pattern: the identity of a session is
+        this text with the runtime session ID in the place of the `*`."""
+        return (f"spiffe://{workload_identity['trust_domain']}/{self.region}/bedrock-agentcore/runtime/"
+                f"{runtime_name}/{runtime_id}/*")
+
     def __init__(self, scope: Construct, construct_id: str, *, issuer: str, agents: dict[str, list[str]],
                  use_cases: list[str], signed: dict, model_id: str, inference_profile_arn: str,
                  foundation_model_arns: list[str], github_owner: str = "",
                  github_subjects: dict[str, str] | None = None, box_agents: list[str] | None = None,
-                 box_mode: str = "agent", kms_app_key_agents: list[str] | None = None, **kwargs) -> None:
+                 box_mode: str = "agent", kms_app_key_agents: list[str] | None = None,
+                 workload_identity: dict | None = None, workload_identity_agents: list[str] | None = None,
+                 workload_identity_jwt_svid: bool = False, **kwargs) -> None:
         """`github_owner`: the account or the organization on GitHub that has the repositories. Every agent has a
         GitHub App (infra/names.py). `github_subjects`: for each repository, the subject of the OIDC token of a
-        workflow that runs from the branch main (infra/config.py)."""
+        workflow that runs from the branch main (infra/config.py).
+        `workload_identity`: the workload identity provider of the account and the template of the agent runtimes
+        (infra/workload_identity.py). `workload_identity_agents`: the agents whose agent runtime has the template.
+        `workload_identity_jwt_svid`: the trial of the JWT-SVID, a second gateway whose JWT authorizer has the keys
+        of the provider. The system does not use a JWT-SVID (README, the alternatives)."""
         super().__init__(scope, construct_id, **kwargs)
 
         package_bucket = s3.Bucket.from_bucket_name(self, "PackageBucket", signed["bucket"])
@@ -271,6 +285,54 @@ class RuntimeStack(Stack):
         log_delivery.node.add_dependency(log_source)
         log_delivery.node.add_dependency(log_destination)
 
+        # --- The trial of the JWT-SVID (IAM agent and workload identity, preview): a second gateway ---
+        # A JWT-SVID is a JWT of the workload identity provider of the account whose subject is the identity of a
+        # session. A gateway has one issuer, so the trial has a gateway of its own: its JWT authorizer has the keys
+        # of the provider. The interceptor, the broker and the tools are the same. The gateway has an identity too
+        # (its template): the sessions of its role have it when the gateway invokes the interceptor and the broker.
+        # AgentCore Gateway sets a template only when it makes a gateway, and the CDK has no property for the
+        # template yet. Only with RUNTIME_IDENTITY_JWT_SVID=true: the system does not use a JWT-SVID.
+        identity_gateway = None
+        if workload_identity and workload_identity_agents and workload_identity_jwt_svid:
+            identity_gateway = G(
+                self, "IdentityGateway", name=names.WORKLOAD_IDENTITY_GATEWAY, role_arn=gateway_role.role_arn,
+                protocol_type="MCP", authorizer_type="CUSTOM_JWT",
+                authorizer_configuration=G.AuthorizerConfigurationProperty(
+                    custom_jwt_authorizer=G.CustomJWTAuthorizerConfigurationProperty(
+                        discovery_url=f"{workload_identity['issuer']}/.well-known/openid-configuration",
+                        allowed_audience=[AUDIENCE])),
+                interceptor_configurations=[G.GatewayInterceptorConfigurationProperty(
+                    interception_points=["REQUEST"],
+                    interceptor=G.InterceptorConfigurationProperty(
+                        lambda_=G.LambdaInterceptorConfigurationProperty(arn=interceptor_fn.function_arn)),
+                    input_configuration=G.InterceptorInputConfigurationProperty(pass_request_headers=True))])
+            identity_gateway.add_property_override("WorkloadIdentityTemplateArn", workload_identity["gateway_template_arn"])
+            identity_gateway.node.add_dependency(gateway_role)
+            identity_target = T(
+                self, "IdentityBrokerTarget", name=TARGET_NAME, gateway_identifier=identity_gateway.attr_gateway_identifier,
+                target_configuration=T.TargetConfigurationProperty(mcp=T.McpTargetConfigurationProperty(
+                    lambda_=T.McpLambdaTargetConfigurationProperty(
+                        lambda_arn=broker_fn.function_arn,
+                        tool_schema=T.ToolSchemaProperty(inline_payload=broker_tools(end_session=True))))),
+                credential_provider_configurations=[
+                    T.CredentialProviderConfigurationProperty(credential_provider_type="GATEWAY_IAM_ROLE")])
+            identity_target.node.add_dependency(gateway_role)
+            identity_log_group = logs.LogGroup(
+                self, "IdentityGatewayLogGroup",
+                log_group_name=f"/aws/vendedlogs/bedrock-agentcore/gateway/APPLICATION_LOGS/{PREFIX}-identity-gateway",
+                retention=logs.RetentionDays.ONE_YEAR, removal_policy=RemovalPolicy.DESTROY)
+            identity_log_source = logs.CfnDeliverySource(
+                self, "IdentityGatewayLogSource", name=f"{PREFIX}-identity-gateway-logs", log_type="APPLICATION_LOGS",
+                resource_arn=identity_gateway.attr_gateway_arn)
+            identity_log_destination = logs.CfnDeliveryDestination(
+                self, "IdentityGatewayLogDestination", name=f"{PREFIX}-identity-gateway-logs",
+                destination_resource_arn=identity_log_group.log_group_arn)
+            identity_log_delivery = logs.CfnDelivery(
+                self, "IdentityGatewayLogDelivery", delivery_source_name=identity_log_source.name,
+                delivery_destination_arn=identity_log_destination.attr_arn)
+            identity_log_delivery.node.add_dependency(identity_log_source)
+            identity_log_delivery.node.add_dependency(identity_log_destination)
+
         # --- The workspace: where the code of a session runs. No execution role: no AWS credentials there.
         # Network mode SANDBOX: no path to the internet. Code that runs there cannot send the code of the
         # repository to an address, and it cannot download anything. The agent gets the packages of a build
@@ -290,7 +352,8 @@ class RuntimeStack(Stack):
             # and a suffix of the service, and its log group has the ID in its name. An execution role writes
             # only the log of its own agent runtime: the log is the record of what the model asked and of what ran
             # in the workspace, and the agent runtime of a different agent must not be able to write in it.
-            runtime_name = f"agentfarm-{agent_id}".replace("-", "_")
+            with_identity = agent_id in (workload_identity_agents or [])
+            runtime_name = names.runtime_name(agent_id, with_identity)
             logs_arn = (f"arn:aws:logs:{self.region}:{self.account}:log-group:"
                         f"/aws/bedrock-agentcore/runtimes/{runtime_name}-*")
             role = iam.Role(
@@ -298,17 +361,30 @@ class RuntimeStack(Stack):
                 assumed_by=iam.ServicePrincipal("bedrock-agentcore.amazonaws.com", conditions={
                     "StringEquals": {"aws:SourceAccount": self.account},
                     "ArnLike": {"aws:SourceArn": f"arn:aws:bedrock-agentcore:{self.region}:{self.account}:*"}}))
+            # An agent runtime with an identity: the model and the workspace only for credentials with the identity
+            # of a runtime session of this agent runtime, from the template of the system. The microVM also has
+            # the credentials of the role without the identity, and the AgentCore SDK uses them when it gets no
+            # credentials with the identity: without these conditions, such a request has no session in CloudTrail.
+            # The pattern has the runtime name and not the runtime ID: the agent runtime needs the role before it
+            # exists. A runtime name is unique in the account and in the Region.
+            with_the_identity = {
+                "StringEquals": {"aws:OriginIdentity/Issuer": workload_identity["provider_arn"],
+                                 "aws:OriginIdentity/WorkloadIdentityTemplateArn": workload_identity["template_arn"]},
+                "StringLike": {"aws:OriginIdentity/Subject": self.identity_of_sessions(
+                    workload_identity, runtime_name, f"{runtime_name}-*")}} if with_identity else {}
             for statement in (
                 # The model of the agent: one inference profile and the foundation model behind it.
-                iam.PolicyStatement(actions=["bedrock:InvokeModel"], resources=[inference_profile_arn]),
+                iam.PolicyStatement(actions=["bedrock:InvokeModel"], resources=[inference_profile_arn],
+                                    conditions=with_the_identity or None),
                 iam.PolicyStatement(
                     actions=["bedrock:InvokeModel"], resources=foundation_model_arns,
-                    conditions={"StringEquals": {"bedrock:InferenceProfileArn": inference_profile_arn}}),
+                    conditions={**with_the_identity, "StringEquals": {
+                        **with_the_identity.get("StringEquals", {}), "bedrock:InferenceProfileArn": inference_profile_arn}}),
                 # The workspace of the system only.
                 iam.PolicyStatement(
                     actions=["bedrock-agentcore:StartCodeInterpreterSession", "bedrock-agentcore:InvokeCodeInterpreter",
                              "bedrock-agentcore:StopCodeInterpreterSession"],
-                    resources=[sandbox.attr_code_interpreter_arn]),
+                    resources=[sandbox.attr_code_interpreter_arn], conditions=with_the_identity or None),
                 # What AgentCore Runtime needs to start the container and to write its log.
                 iam.PolicyStatement(actions=["ecr:GetAuthorizationToken"], resources=["*"]),
                 iam.PolicyStatement(actions=["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"],
@@ -339,15 +415,45 @@ class RuntimeStack(Stack):
                     "CODE_INTERPRETER_ID": sandbox.attr_code_interpreter_id, "WORKSPACE_NETWORK": WORKSPACE_NETWORK,
                     # A box of Strands Box for this agent (agent/boxed.py): `agent` puts the complete agent inside
                     # a box, `work` the work of a session only. An agent that is not in the list has no box.
-                    "AGENT_BOX": box_mode if agent_id in (box_agents or []) else "none"})
+                    "AGENT_BOX": box_mode if agent_id in (box_agents or []) else "none",
+                    # With a workload identity template: the agent loads the AgentCore SDK, which gets the
+                    # credentials with the identity of the runtime session (agent/workload_identity.py).
+                    "WORKLOAD_IDENTITY": "session" if agent_id in (workload_identity_agents or []) else "none"})
             runtime.node.add_dependency(role)
             runtimes[agent_id] = runtime
+            # IAM agent and workload identity (preview): AgentCore attests the runtime name, the runtime ID and the
+            # runtime session ID of every request, and AWS STS adds the identity of the template to the session of
+            # the execution role. The CDK has no property for the template yet. AgentCore Runtime sets a template
+            # only when it makes an agent runtime.
+            if with_identity:
+                runtime.add_property_override("WorkloadIdentityTemplateArn", workload_identity["template_arn"])
             # The JWT of a session, for the runtime sessions of this agent runtime only. A different agent runtime
             # with the same execution role has credentials of the same role, and its caller selects the runtime
             # session ID: without the ARN of this agent runtime, it gets the JWT of any session of this agent.
             # A policy of its own: it names the agent runtime, and the agent runtime needs the role before it exists.
             this_runtime = {"aws:AgentCoreRuntimeSourceArn": runtime.attr_agent_runtime_arn}
+            # An agent runtime with an identity gets a JWT without tags, in which AWS STS writes the identity of the
+            # session: AWS STS takes the identity from the session of the role, and the request has no value that
+            # the agent selects. Only for a session with an identity of this agent runtime, from the template of the
+            # system and the provider of the account, for the audience of the gateway. The policy allows no tag, and
+            # the credentials of the role without the identity get no JWT. With the trial of the JWT-SVID: also a
+            # JWT-SVID, whose subject is that identity.
             iam.Policy(self, f"SessionTokenPolicy-{agent_id}", roles=[role], statements=[
+                iam.PolicyStatement(
+                    actions=["sts:GetWebIdentityToken"], resources=["*"],
+                    conditions={
+                        "StringEquals": {"sts:TokenType": ["AWSIdentity", "JWT_SVID"] if workload_identity_jwt_svid
+                                         else "AWSIdentity", "sts:SigningAlgorithm": "ES384",
+                                         "aws:OriginIdentity/Issuer": workload_identity["provider_arn"],
+                                         # The template that made the identity: a different template of the
+                                         # provider can have a path pattern that gives the same text.
+                                         "aws:OriginIdentity/WorkloadIdentityTemplateArn": workload_identity["template_arn"]},
+                        "StringLike": {"aws:OriginIdentity/Subject": self.identity_of_sessions(
+                            workload_identity, runtime_name, runtime.attr_agent_runtime_id)},
+                        "ForAllValues:StringEquals": {"sts:IdentityTokenAudience": AUDIENCE},
+                        "Null": {"sts:IdentityTokenAudience": "false"},
+                        "NumericLessThanEquals": {"sts:DurationSeconds": str(TOKEN_LIFETIME_SECONDS)}})
+            ] if with_identity else [
                 # One audience, 900 seconds at most, all three tags.
                 iam.PolicyStatement(
                     actions=["sts:GetWebIdentityToken"], resources=["*"],
@@ -530,12 +636,20 @@ class RuntimeStack(Stack):
             "GatewayUrl": gateway.attr_gateway_url,
             "GatewayArn": gateway.attr_gateway_arn,
             "GatewayLogGroupName": gateway_log_group.log_group_name,
+            "IdentityGatewayUrl": identity_gateway.attr_gateway_url if identity_gateway else "none",
+            "IdentityGatewayId": identity_gateway.attr_gateway_identifier if identity_gateway else "none",
+            "IdentityGatewayArn": identity_gateway.attr_gateway_arn if identity_gateway else "none",
             "TrailArn": trail.trail_arn,
             "TrailName": f"{PREFIX}-trail",
             "TrailBucketName": trail_bucket.bucket_name,
             "CodeInterpreterId": sandbox.attr_code_interpreter_id,
             "CodeInterpreterArn": sandbox.attr_code_interpreter_arn,
             "WorkspaceNetworkMode": WORKSPACE_NETWORK,
+            "WorkloadIdentityAgents": ",".join(agent for agent in agents if agent in (workload_identity_agents or [])) or "none",
+            "WorkloadIdentity": self.to_json_string({
+                key: workload_identity[key] for key in (
+                    "provider_arn", "issuer", "trust_domain", "template_arn", "gateway_template_arn")}
+                if workload_identity and workload_identity_agents else {}),
             "BoxAgents": ",".join(agent for agent in agents if agent in (box_agents or [])) or "none",
             "BoxMode": box_mode if box_agents else "none",
             "GitHubAppKeys": self.to_json_string(app_key_ids) if app_key_ids else "none",

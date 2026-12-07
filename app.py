@@ -8,7 +8,7 @@ import boto3
 
 from infra import names
 from infra.config import github_owner, github_workflow_subject
-from infra.registry import AGENTS, KMS_APP_KEY_AGENTS, MODEL_ID, USE_CASES
+from infra.registry import AGENTS, KMS_APP_KEY_AGENTS, MODEL_ID, USE_CASES, WORKLOAD_IDENTITY_AGENTS
 from infra.signing import SigningStack
 from runtime.infra.stack import RuntimeStack
 
@@ -37,6 +37,13 @@ packages = signed["packages"]
 # agent of the stack. The agents of the stack: the variable RUNTIME_AGENTS, a list of agent IDs of the registry
 # with commas between them. Every agent of the list needs its GitHub App.
 RUNTIME_AGENTS = {agent.strip(): AGENTS[agent.strip()] for agent in os.environ.get("RUNTIME_AGENTS", "agent-alpha,agent-beta").split(",")}
+# The agents whose agent runtime has an identity of IAM agent and workload identity. The provider of the account
+# and the template are not resources of a stack: `make runtime-identity` makes them and writes this file.
+IDENTITY_AGENTS = [agent for agent in WORKLOAD_IDENTITY_AGENTS if agent in RUNTIME_AGENTS]
+identity_file = Path(__file__).resolve().parent / ".build" / "workload-identity.json"
+if IDENTITY_AGENTS and not identity_file.exists():
+    raise SystemExit("No .build/workload-identity.json: run `make runtime-identity` (the provider and the template).")
+WORKLOAD_IDENTITY = json.loads(identity_file.read_text()) if IDENTITY_AGENTS else None
 if all(name in packages for name in ("broker", "interceptor", "starter")):
     OWNER = github_owner()
     RuntimeStack(app, names.RUNTIME_STACK, issuer=federation["IssuerIdentifier"], agents=RUNTIME_AGENTS,
@@ -51,5 +58,8 @@ if all(name in packages for name in ("broker", "interceptor", "starter")):
                  box_mode=os.environ.get("RUNTIME_BOX_MODE") or "agent",
                  # The agents whose GitHub App has its private key in AWS KMS (infra/registry.py).
                  kms_app_key_agents=[agent for agent in KMS_APP_KEY_AGENTS if agent in RUNTIME_AGENTS],
+                 workload_identity=WORKLOAD_IDENTITY, workload_identity_agents=IDENTITY_AGENTS,
+                 # The trial of the JWT-SVID: a second gateway, and functions that accept a JWT-SVID (infra/config.py).
+                 workload_identity_jwt_svid=os.environ.get("RUNTIME_IDENTITY_JWT_SVID") == "true",
                  env=environment)
 app.synth()

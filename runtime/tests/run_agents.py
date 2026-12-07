@@ -35,7 +35,7 @@ from botocore.exceptions import ClientError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
-from infra.names import (GITHUB_APP_KEY_ALIAS_PREFIX, GITHUB_APP_NAME_PREFIX, GITHUB_APP_SECRET_PREFIX,  # noqa: E402
+from infra.names import (AUDIENCE, GITHUB_APP_KEY_ALIAS_PREFIX, GITHUB_APP_NAME_PREFIX, GITHUB_APP_SECRET_PREFIX,  # noqa: E402
                          GITHUB_APP_SETTINGS_PREFIX, RUNTIME_STACK, RUNTIME_TOKEN_ROLE_PREFIX)
 from runtime.tests.repository import repository as hosted_repository  # noqa: E402
 from runtime.tests.session import session_status  # noqa: E402
@@ -178,9 +178,37 @@ def main() -> int:
                             entry("aws:TagKeys", ["agent_id", "session_id", "repository"], "stringList")])
         return answer["EvaluationResults"][0]["EvalDecision"]
 
+    # An agent runtime with an identity (IAM agent and workload identity): its execution role requests a JWT without
+    # tags, and only with the identity of a runtime session of its own agent runtime.
+    identity_agents = [a for a in config.get("WorkloadIdentityAgents", "none").split(",") if a != "none"]
+    identity = json.loads(config.get("WorkloadIdentity") or "{}")
+
+    def may_request(agent: str, subject: str | None) -> str:
+        entry = lambda key, value, kind="string": {"ContextKeyName": key, "ContextKeyValues": value if isinstance(value, list) else [value], "ContextKeyType": kind}  # noqa: E731
+        answer = iam.simulate_principal_policy(
+            PolicySourceArn=f"arn:aws:iam::{account}:role/{RUNTIME_TOKEN_ROLE_PREFIX}{agent}", ActionNames=["sts:GetWebIdentityToken"],
+            ContextEntries=[entry("sts:TokenType", "AWSIdentity"), entry("sts:SigningAlgorithm", "ES384"),
+                            entry("sts:IdentityTokenAudience", [AUDIENCE], "stringList"), entry("sts:DurationSeconds", "300", "numeric"),
+                            *([entry("aws:OriginIdentity/Subject", subject), entry("aws:OriginIdentity/Issuer", identity["provider_arn"]),
+                               entry("aws:OriginIdentity/WorkloadIdentityTemplateArn", identity["template_arn"])] if subject else [])])
+        return answer["EvaluationResults"][0]["EvalDecision"]
+
+    def identity_of(agent: str) -> str:
+        runtime_id = runtime_arns[agent].rsplit("/", 1)[-1]
+        return (f"spiffe://{identity['trust_domain']}/{REGION}/bedrock-agentcore/runtime/"
+                f"{runtime_id.rsplit('-', 1)[0]}/{runtime_id}/{sid}")
+
     for agent in agents:
         other = [a for a in agents if a != agent][0]
         own_repository = repositories[registry[agent][0]]
+        if agent in identity_agents:
+            simulated[agent] = {"a JWT without tags, with the identity of a session of its agent runtime": may_request(agent, identity_of(agent)),
+                                f"a JWT without tags, with the identity of a session of the agent runtime of {other}": may_request(agent, identity_of(other)),
+                                "a JWT without tags, without an identity": may_request(agent, None),
+                                "a JWT with tags, with its own agent ID and a repository of its own": may_tag(agent, agent, own_repository)}
+            decisions = list(simulated[agent].values())
+            passed = passed and decisions[0] == "allowed" and all(decision != "allowed" for decision in decisions[1:])
+            continue
         foreign = [repositories[u] for u in repositories if u not in registry[agent]]
         simulated[agent] = {"its own agent ID and a repository of its own": may_tag(agent, agent, own_repository),
                             f"the agent ID {other}": may_tag(agent, other, own_repository),

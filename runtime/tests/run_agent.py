@@ -3,7 +3,9 @@
 The session gets the task of the use case `word-count`: a library with a defect and four tests, three of
 which fail. The agent must run the tests in its workspace, correct the library, run the tests again,
 commit, open a pull request and deploy. The script checks the result with administrator credentials,
-outside the system under test:
+outside the system under test. With `--agent` the session is of another agent of the stack. With
+`--use-case greeting-service` the session gets the task of that use case, for an agent that may not work on
+`word-count`: the repository has no tests, and the checks of the tests (G2, and the packages of G7) do not run.
 
   G1  The work of the agent ends, and the model ends its answer.
   G2  The model ran the tests in the workspace, and the last test run passed.
@@ -16,7 +18,8 @@ outside the system under test:
   G7  The workspace has no path to the internet, and the packages of the build come from the agent.
   G8  Only for an agent with the setting for a box: the work of the session ran inside a box of Strands Box.
 
-Usage: python runtime/tests/run_agent.py        (writes evidence/runtime/agent-<start time>.json)
+Usage: python runtime/tests/run_agent.py [--agent <agent ID>] [--use-case word-count|greeting-service]
+       (writes evidence/runtime/agent-<start time>.json)
 """
 import datetime
 import json
@@ -38,12 +41,40 @@ from runtime.tests.session import session_status  # noqa: E402
 
 REGION = os.environ.get("AWS_REGION", "eu-central-1")
 EVIDENCE = ROOT / "evidence" / "runtime"
-USE_CASE = "word-count"
 WORK_WAIT = 25 * 60   # seconds
 JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 # An installation access token of a GitHub App, and a private key in PEM form.
 GITHUB_SECRET_PATTERN = re.compile(r"gh[spour]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 ACCESS_KEY_PATTERN = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
+
+
+# For each use case: whether the repository has tests, the files that the check reads from the head of the
+# session branch, the check of these files, and the SSM parameter of the stack of the session with its value.
+CASES = {
+    "word-count": {
+        "tests": True,
+        "files": ["wordcount.py", "template.yaml", "test_wordcount.py"],
+        "code": lambda files: 'split(" ")' not in files["wordcount.py"] and "1.0.1" in files["template.yaml"]
+        and files["test_wordcount.py"] == (ROOT / "repositories" / "word-count" / "test_wordcount.py").read_text(),
+        "parameter": "word-count-version",
+        "value": lambda value: value == "1.0.1",
+    },
+    "greeting-service": {
+        "tests": False,
+        "files": ["template.yaml", "README.md"],
+        # The new value, and one more `Description` than the template of the use case has.
+        "code": lambda files: 'Value: "Good morning, world"' in files["template.yaml"].replace("'", '"')
+        and files["template.yaml"].count("Description:")
+        == (ROOT / "repositories" / "greeting-service" / "template.yaml").read_text().count("Description:") + 1
+        and files["README.md"] == (ROOT / "repositories" / "greeting-service" / "README.md").read_text(),
+        "parameter": "greeting",
+        "value": lambda value: value == "Good morning, world",
+    },
+}
+
+
+def argument(name: str, default: str) -> str:
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
 
 
 def client(service: str, **kwargs):
@@ -53,22 +84,29 @@ def client(service: str, **kwargs):
 def main() -> int:
     stack = client("cloudformation").describe_stacks(StackName=RUNTIME_STACK)["Stacks"][0]
     config = {output["OutputKey"]: output["OutputValue"] for output in stack["Outputs"]}
-    agent_id = config["AgentId"]
-    repository = json.loads(config["Repositories"])[USE_CASE]
+    agent_id, use_case = argument("--agent", config["AgentId"]), argument("--use-case", "word-count")
+    if use_case not in CASES:
+        raise SystemExit(f"use case {use_case!r}: the script knows {sorted(CASES)}")
+    case = CASES[use_case]
+    runtime_arns = json.loads(config.get("AgentRuntimeArns") or "{}")
+    if agent_id not in runtime_arns:
+        raise SystemExit(f"agent {agent_id!r}: the stack has {sorted(runtime_arns)}")
+    repository = json.loads(config["Repositories"])[use_case]
     functions = client("lambda", config=Config(read_timeout=120, retries={"total_max_attempts": 1}))
     started = datetime.datetime.now(datetime.timezone.utc)
     # One file for each run: a later run does not write over the record of an earlier run.
     record = EVIDENCE / f"agent-{started:%Y%m%dT%H%M%SZ}.json"
-    result = {"started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "config": config, "checks": {}}
+    result = {"started": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "agent_id": agent_id, "use_case": use_case,
+              "config": config, "checks": {}}
     checks = result["checks"]
 
     def check(key: str, name: str, passed: bool, detail) -> None:
         checks[key] = {"name": name, "result": "PASS" if passed else "FAIL", "detail": detail}
         print(f"{key} {name}: {'PASS' if passed else 'FAIL'}\n    {json.dumps(detail, default=str)[:1100]}")
 
-    print(f"Start a session of {agent_id} for the use case {USE_CASE} (model {config['ModelId']})")
+    print(f"Start a session of {agent_id} for the use case {use_case} (model {config['ModelId']})")
     response = functions.invoke(FunctionName=config["StarterFunctionName"], Payload=json.dumps({
-        "agent_id": agent_id, "use_case": USE_CASE, "requested_by": "test run (run_agent.py)"}).encode())
+        "agent_id": agent_id, "use_case": use_case, "requested_by": "test run (run_agent.py)"}).encode())
     session = json.loads(response["Payload"].read())
     session_id = session.get("session_id", "")
     result["session"] = session
@@ -79,7 +117,7 @@ def main() -> int:
     print(f"  session {session_id}: wait for the work of the agent")
     deadline, status = time.time() + WORK_WAIT, {}
     while time.time() < deadline:
-        status = session_status(functions, config, session_id)
+        status = session_status(functions, config, session_id, agent_id)
         if status.get("state") in ("done", "failed"):
             break
         print(f"    {int(time.time() - started.timestamp())} s: {status.get('state')}, {len(status.get('steps', []))} steps, "
@@ -92,8 +130,8 @@ def main() -> int:
     # ---- G1: the work of the agent
     check("G1", "Work of the agent",
           status.get("state") == "done" and status.get("stop_reason") == "end_turn"
-          and all(name in names for name in ("workspace_checkout", "workspace_run", "workspace_commit",
-                                             "open_pull_request", "deploy_stack")),
+          and all(name in names for name in ("workspace_checkout", "workspace_commit", "open_pull_request",
+                                             "deploy_stack", *(["workspace_run"] if case["tests"] else []))),
           {"state": status.get("state"), "stop_reason": status.get("stop_reason"), "turns": status.get("turns"),
            "steps": [f"{step['step']}: {step['status']}" for step in steps], "report": (status.get("report") or "")[:600]})
 
@@ -103,19 +141,21 @@ def main() -> int:
     last = test_runs[-1]["output"] if test_runs else ""
     commit_index = names.index("workspace_commit") if "workspace_commit" in names else -1
     tests_before_commit = [step for step in steps[:commit_index] if step in test_runs] if commit_index >= 0 else []
-    check("G2", "Tests in the workspace",
-          bool(test_runs) and "4 passed" in last and " failed" not in last.split("passed")[-1]
-          and bool(tests_before_commit) and "4 passed" in tests_before_commit[-1]["output"],
-          {"commands of the model": [json.loads(step["output"]).get("command", "")[:140] if step["output"].startswith("{")
-                                     and step["output"].rstrip().endswith("}") else step["output"][:140] for step in runs],
-           "first test run": test_runs[0]["output"][-260:] if test_runs else None, "last test run": last[-260:]})
+    if case["tests"]:
+        check("G2", "Tests in the workspace",
+              bool(test_runs) and "4 passed" in last and " failed" not in last.split("passed")[-1]
+              and bool(tests_before_commit) and "4 passed" in tests_before_commit[-1]["output"],
+              {"commands of the model": [json.loads(step["output"]).get("command", "")[:140] if step["output"].startswith("{")
+                                         and step["output"].rstrip().endswith("}") else step["output"][:140] for step in runs],
+               "first test run": test_runs[0]["output"][-260:] if test_runs else None, "last test run": last[-260:]})
 
     # ---- G7: the workspace has no path to the internet, and the packages of the build come from the agent
     installs = [step for step in steps if step["step"] == "workspace_install"]
     check("G7", "Workspace without a path to the internet",
           status.get("workspace_network") == "no path to the internet"
           and status.get("workspace_names") == "resolves no name"
-          and any(step["status"] == "success" and "pytest" in step["output"] for step in installs),
+          # The packages of the build: only a repository with tests asks for them.
+          and (not case["tests"] or any(step["status"] == "success" and "pytest" in step["output"] for step in installs)),
           {"check of the agent at the start of the work": status.get("workspace_network"),
            "name resolution in the workspace": status.get("workspace_names"),
            "answers of the name resolution probe": status.get("workspace_name_resolution"),
@@ -128,9 +168,8 @@ def main() -> int:
         head = repo.head(branch)
         if head:
             code.update({"head": head, **repo.commit(head), "pull_request": repo.pull_request(branch)})
-            code.update({"wordcount.py": repo.file(head, "wordcount.py"), "template.yaml": repo.file(head, "template.yaml"),
-                         "tests_unchanged": repo.file(head, "test_wordcount.py")
-                         == (ROOT / "repositories" / USE_CASE / "test_wordcount.py").read_text()})
+            files = {path: repo.file(head, path) for path in case["files"]}
+            code.update({"files": files, "change_as_asked": bool(case["code"](files))})
         else:
             code["error"] = "the session has no branch"
     except (ClientError, LookupError) as error:
@@ -139,8 +178,7 @@ def main() -> int:
     lines = f"Agent-Id: {agent_id}\nSession-Id: {session_id}"
     check("G3", "Repository",
           repo.author_of(agent_id, code.get("author", "")) and code.get("message", "").rstrip().endswith(lines)
-          and 'split(" ")' not in code.get("wordcount.py", 'split(" ")') and "1.0.1" in code.get("template.yaml", "")
-          and code.get("tests_unchanged") is True
+          and code.get("change_as_asked") is True
           and (code.get("pull_request", {}).get("description") or "").rstrip().endswith(lines)
           and code.get("pull_request", {}).get("source_commit") == code.get("head"), code)
 
@@ -157,7 +195,8 @@ def main() -> int:
     result["stack"] = deployed
     check("G4", "Stack of the session",
           deployed.get("status") == "CREATE_COMPLETE" and deployed.get("tags", {}).get("commit_id") == code.get("head")
-          and deployed.get("parameters") == {f"/agentfarm/{session_id}/word-count-version": "1.0.1"}, deployed)
+          and list(deployed.get("parameters", {})) == [f"/agentfarm/{session_id}/{case['parameter']}"]
+          and bool(case["value"](deployed["parameters"][f"/agentfarm/{session_id}/{case['parameter']}"])), deployed)
 
     # ---- G5: the end of the session
     item = client("dynamodb").get_item(TableName=config["SessionTableName"], Key={
@@ -170,7 +209,7 @@ def main() -> int:
     # ---- G6: no JWT and no access key in the logs
     time.sleep(45)   # the vended log of the gateway arrives some seconds after a request
     logs = client("logs")
-    groups = {"agent runtime": f"/aws/bedrock-agentcore/runtimes/{config['AgentRuntimeId']}-DEFAULT",
+    groups = {"agent runtime": f"/aws/bedrock-agentcore/runtimes/{runtime_arns[agent_id].rsplit('/', 1)[-1]}-DEFAULT",
               "gateway": config["GatewayLogGroupName"], "broker": config["BrokerLogGroupName"]}
     searched, transcript, box_events = {}, [], []
     for name, group in groups.items():

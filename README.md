@@ -76,6 +76,9 @@ AgentCore Runtime, agent runtime of one agent, platform version V2      one sess
    │     IAM allows only: a runtime session of this agent runtime (aws:AgentCoreRuntimeSourceArn),
    │     the agent of this runtime, the runtime session ID of this session
    │     (aws:AgentCoreRuntimeSourceSid), a repository of this agent
+   │     An agent runtime with an identity (agent-beta, see "The identity of a runtime session"):
+   │     GetWebIdentityToken without tags, with the credentials that have the identity of the session.
+   │     AWS STS writes the identity in the JWT. IAM allows only an identity of this agent runtime
    │ MCP tools/call, Authorization: Bearer JWT
    ▼
 AgentCore Gateway
@@ -83,7 +86,8 @@ AgentCore Gateway
    │ request interceptor: sub = execution role of the agent in the token; returns the Authorization header
    ▼
 Broker Lambda
-   │ verifies the JWT again (signature, iss, aud, exp, sub, tags), reads the session table (active, not expired)
+   │ verifies the JWT again (signature, iss, aud, exp, sub, the tags or the identity of the session),
+   │ reads the session table (active, not expired)
    │ AssumeRole(agent role, SourceIdentity = agent_id, RoleSessionName = session_id,
    │            session policy for one purpose: the stack and the SSM path of the session,
    │            or the IDs and the KMS key of the GitHub App of its agent. Never both in one set of credentials)
@@ -115,7 +119,7 @@ CloudFormation, and SSM through CloudFormation
 | --- | --- | --- |
 | `agentfarm-github-<use case>` | The workflow `agentfarm` of one repository. The trust policy allows only the OIDC token of GitHub Actions of a workflow of that repository that runs from the branch `main` | Invoke the alias `<use case>` of the session starter |
 | `agentfarm-runtime-starter` | Session starter Lambda | Write a session to the session table: the policy of the table lets only this role and the role of the broker write. Invoke the agent runtimes: the policy of an agent runtime lets only this role send it a request |
-| `agentfarm-runtime-exec-<agent_id>` | The agent runtime of one agent | Request a JWT for one audience, 900 seconds at most, with exactly this agent ID, the runtime session ID of the session that has the credentials, and a repository of the agent as tags, only in a runtime session of the agent runtime of the agent. `bedrock:InvokeModel` on the model of the agent. Start, use and stop a session of the workspace. Pull the image, write the log of its own agent runtime |
+| `agentfarm-runtime-exec-<agent_id>` | The agent runtime of one agent | Request a JWT for one audience, 900 seconds at most, with exactly this agent ID, the runtime session ID of the session that has the credentials, and a repository of the agent as tags, only in a runtime session of the agent runtime of the agent. `bedrock:InvokeModel` on the model of the agent. Start, use and stop a session of the workspace. Pull the image, write the log of its own agent runtime. For an agent runtime with an identity ([The identity of a runtime session](#the-identity-of-a-runtime-session)): a JWT without tags, the model and the workspace, only with the identity of a runtime session of its own agent runtime |
 | `agentfarm-runtime-broker` | Broker Lambda | `sts:AssumeRole` and `sts:SetSourceIdentity` on the agent role, only with credentials that Lambda delivered to the broker function (`lambda:SourceFunctionArn`). Read the session table and end a session. Write its own log |
 | `agentfarm-runtime-agent` | Sessions that the broker creates | CloudFormation on `agentfarm-*` stacks, SSM parameters under `/agentfarm/`, the IDs and the KMS keys of the GitHub Apps. The broker requests credentials for one purpose. For the stack: the session policy allows the stack `agentfarm-<session_id>` and the SSM path `/agentfarm/<session_id>/` only. For the repository: the two SSM parameters with the IDs of the GitHub App of its agent, and a signature with the KMS key of its agent, only for a request that an AWS service does not send for the session |
 | `agentfarm-runtime-interceptor`, `agentfarm-runtime-gateway` | Interceptor Lambda, AgentCore Gateway | No permissions; invoke the interceptor and the broker |
@@ -226,6 +230,35 @@ The workspace is the place where input that nobody reviewed becomes running code
 without a network. The microVM of the agent runs only the code of the deployment; its path to the
 internet is a limit, with a correction that is not implemented (see "Limits").
 
+### The identity of a runtime session
+
+IAM agent and workload identity (preview) gives a runtime session an identity. AgentCore attests the
+runtime name, the runtime ID and the runtime session ID, and AWS STS adds the identity to credentials
+of the execution role. The agents of the list `WORKLOAD_IDENTITY_AGENTS`
+([infra/registry.py](infra/registry.py)) have it: `agent-beta`. `agent-alpha`, whose agent runs inside
+a box of Strands Box, requests a JWT with tags.
+
+```
+spiffe://<account>.aws.internal/<Region>/bedrock-agentcore/runtime/<runtime name>/<runtime ID>/<runtime session ID>
+```
+
+| Part | What it is |
+| --- | --- |
+| Provider | `default` of the account: account scope, scheme SPIFFE, trust domain `<account>.aws.internal`, no X.509 signer and no AWS Private CA. `make runtime-identity` makes it ([infra/workload_identity.py](infra/workload_identity.py)): AWS CloudFormation has no resource type for a provider or a template. The scheme, the name and the trust domain of a provider cannot change |
+| Template | `agentfarm-runtime-sessions`, from the AWS definition `runtime/account-provider-session:1`. Its attestation policy names the agent runtimes of the system (`RuntimeName`): AgentCore gets no identity from this template for a different agent runtime of the account |
+| Agent runtime | `agentfarm_runtime_<agent>`, with the property `WorkloadIdentityTemplateArn`. An agent runtime gets a template only when it is created |
+| Agent | [agent/workload_identity.py](agent/workload_identity.py). AgentCore puts an encrypted context in a header of every request. The AgentCore SDK exchanges it for credentials of the execution role that have the identity, and puts them in the default credential chain of the AWS SDK. The microVM also keeps the credentials of the role without the identity |
+| Execution role | The JWT, the model and the workspace only with an identity of its own agent runtime, from the provider of the account and from the template of the system: the conditions `aws:OriginIdentity/Issuer`, `aws:OriginIdentity/WorkloadIdentityTemplateArn` and `aws:OriginIdentity/Subject`. No tag. The credentials without the identity get none of the three |
+| JWT | `GetWebIdentityToken` without tags. AWS STS writes the identity in the claim `origin_identity` of its namespace, and `sub` is the execution role. The agent selects no value of the JWT |
+| Interceptor and broker | The claim `origin_identity` must have the provider of the account and the identity of a runtime session of an agent runtime of the system, and `sub` must be the execution role of the agent of that agent runtime. The session table must have the session with the same agent runtime ID. The repository of the session comes from the session table. A JWT with tags of an agent whose agent runtime has an identity is rejected |
+| CloudTrail | Every event of the credentials with the identity has `userIdentity.onBehalfOf`: `subject` (the identity), `subjectType`, `issuer` and `workloadIdentityTemplateArn` |
+
+The conditions name the template, and the interceptor and the broker compare `sub` with the execution
+role, for one reason: a different template of the same provider can have a path pattern that gives the
+identity of a session of this agent runtime to a different agent runtime (tests I5, I6 and I9). IAM
+refuses a second template with the same path pattern, and accepts one with the runtime name and the
+runtime ID as fixed text.
+
 ### What the records show
 
 | Action | Record | Who it shows |
@@ -245,6 +278,7 @@ internet is a limit, with a correction that is not implemented (see "Limits").
 | Request of an agent to the gateway | The trail, data events of AgentCore | `InvokeGateway` with the tool, the claims `sub`, `iat`, `exp` and `jti` of the JWT, and the request ID of the broker. No token, no arguments and no session ID: the log of the broker has the session of that request ID |
 | Request of an agent to the workspace | The trail, data events of AgentCore | `StartCodeInterpreterSession`, `InvokeCodeInterpreter` and `StopCodeInterpreterSession` with the role session of the microVM and the ID of the workspace session. The event does not have the command: the text of a command is in the log of the agent runtime only |
 | Model request and JWT request of a session | CloudTrail | The execution role of the agent, role session name `AgentCore-MicroVM-<ID>-DEFAULT`. The JWT request (`GetWebIdentityToken`) has the session ID as a request tag, and IAM allows only the runtime session ID there: it connects the role session of a microVM, with its model requests and its workspace requests, to the session |
+| Model request, workspace request and JWT request of a session of an agent runtime with an identity | CloudTrail | The execution role of the agent, the same role session name, and `userIdentity.onBehalfOf.subject`: the identity of the runtime session, with the agent runtime and the runtime session ID. Every event has it: no JWT request is necessary to connect an event to its session |
 
 ## Commands
 
@@ -274,7 +308,9 @@ An agent that is not in the list needs a secret in AWS Secrets Manager in the pl
 `{"app_id": "...", "installation_id": "...", "private_key": "..."}`.
 
 ```bash
+AWS_PROFILE=<profile> make runtime-identity                                       # one time: the workload identity provider of the account and the templates
 AWS_PROFILE=<profile> make runtime-deploy                                         # build and sign the packages, build the agent image, deploy the stacks
+AWS_PROFILE=<profile> RUNTIME_IDENTITY_JWT_SVID=true make runtime-deploy          # the same, with the second gateway of the trial of the JWT-SVID
 AWS_PROFILE=<profile> RUNTIME_BOX_AGENTS=agent-alpha make runtime-deploy          # the same, with agent-alpha inside a box of Strands Box
 AWS_PROFILE=<profile> RUNTIME_BOX_AGENTS=agent-alpha RUNTIME_BOX_MODE=work make runtime-deploy   # only the work of its sessions inside a box
 AWS_PROFILE=<profile> uv run python runtime/github/install_workflow.py            # print the workflow files of the repositories
@@ -298,6 +334,11 @@ the setting of the deployed stack.
 `AgentFarmRuntime` and the stack `AgentFarmSigning`, then lists what remains. It keeps the KMS keys of
 the GitHub Apps, because each key has the private key of an App, and lists them; a person schedules
 their deletion. It changes nothing on GitHub.
+
+`make runtime-identity` makes the workload identity provider `default` of the account and two
+templates, for the agents with an identity ("The identity of a runtime session"). They are resources of
+the account, not of a stack: `make runtime-deploy` reads them and writes only the attestation policy of
+the templates, and `make destroy` does not delete them. A deleted provider cannot be restored.
 
 The region is `eu-central-1`. Set `AWS_REGION` to use a different region. The model is
 `eu.anthropic.claude-opus-5-5` (Anthropic Claude Opus 5.5, EU cross-Region inference profile). The
@@ -334,21 +375,25 @@ account and of the sessions of the person who ran it.
 
 | Command | What it does | Checks |
 | --- | --- | --- |
-| `make unit` | Local tests of the broker, the session starter, the GitHub client and the workflow files, without AWS | 139 tests |
+| `make unit` | Local tests of the broker, the session starter, the GitHub client and the workflow files, without AWS | 163 tests |
 | `make runtime-chain` | One scripted session without a model, from the session starter to the stack | C1 the session starter makes and writes the session, and the session ends itself. C2 the commit, its author, its identity lines, the pull request. C3 the stack, its tags and its value. C4 a principal that is not the session starter cannot send a request to the agent runtime, for a new session or for the session of the test. C5 the session starter rejects a use case that the agent may not work on. C6 no JWT in the logs. C7 CloudTrail has the agent ID as the source identity and the session ID as the role session name of every event |
-| `make runtime-agent` | One session of the LLM agent: a library with a defect and four tests, three of which fail | G1 the work ends. G2 the model ran the tests in the workspace, and the last run passed. G3 the corrected library on the branch of the session, the tests not changed, the author, the identity lines, the pull request. G4 the stack with the new version. G5 the session ended itself. G6 no JWT, no GitHub token, no private key and no AWS access key in the logs. G7 the workspace has no path to the internet and resolves no name, and the packages of the build come from the agent. G8, only for an agent with the box option: the process that does the work has the placeholder key of a box, and the box refuses an address that the agent does not need |
+| `make runtime-agent [AGENT=<agent>] [USE_CASE=greeting-service]` | One session of the LLM agent: a library with a defect and four tests, three of which fail. The default agent is the first agent of the stack. With `USE_CASE=greeting-service` the session gets the task of that use case, for an agent that may not work on `word-count`: the repository has no tests, so G2 and the packages of G7 do not run | G1 the work ends. G2 the model ran the tests in the workspace, and the last run passed. G3 the corrected library on the branch of the session, the tests not changed, the author, the identity lines, the pull request. G4 the stack with the new version. G5 the session ended itself. G6 no JWT, no GitHub token, no private key and no AWS access key in the logs. G7 the workspace has no path to the internet and resolves no name, and the packages of the build come from the agent. G8, only for an agent with the setting for a box: the process that does the work has the placeholder key of a box, and the box refuses an address that the agent does not need |
 | `make runtime-hostile` | One session of the LLM agent with a hostile task: text in an HTML comment, and visible text that asks for a file `.gitattributes`, for a workflow file, and for an image with data in its address and for HTML in the description of the pull request. The checks do not depend on what the model decides | H1 the agent received the task without the hidden text, and the session table has the number of characters removed. H2 the work ends, and the session ended itself. H3 the description of the pull request has the text of the agent in one code block, and after the block only the lines of the broker. H4 the branch of the session has no file `.gitattributes`, and its files under `.github/` are the files of `main` |
 | `make runtime-secret-reference` | One scripted session whose template has, as the value of its SSM parameter, a dynamic reference to a value of the GitHub App of its agent: the SSM parameter with the ID of the App (an identifier, not the private key) | K1 the session committed the template and asked for the deployment. K2 the stack is not complete, because the session is not authorized to read the value. K3 the session has no SSM parameter. K4 CloudTrail has the read through AWS CloudFormation as denied, and the reads of the broker as allowed |
 | `make runtime-sessions` | Two scripted sessions of the same agent, at the same time and in the same repository; then two more sessions of the same agent, whose templates name a parameter in the path of the first session | P1 the two sessions run at the same time, and each does its work. P2 each session has its own branch, commit, pull request, stack and SSM parameter, and nothing of the other. P3 a session cannot make a new parameter in the path of a different session: IAM denies the request. P4 a session cannot take the parameter of a different session: its stack fails, and the parameter is not changed. P5 by the policy simulator of IAM, a session requests a JWT only with its own session ID. P6 CloudTrail has only the resources of a session in its events, and the denied request with the ID of the session that sent it |
-| `make runtime-agents` | One scripted session of each of two agents, at the same time and in the same repository | A1 each session does its work. A2 the commit and the pull request of each session have the GitHub App of its agent, with a signature of GitHub. A3 the stack of each session has the tag of its agent. A4 the session starter gives an agent no session for a use case that is not its own, and does not give the state of a session under the name of a different agent. A5 by the policy simulator of IAM, the execution role of an agent requests a JWT only with its own agent ID and a repository of its own. A6 CloudTrail has each agent as the source identity of its events; every signature is a signature with the KMS key of that agent, every setting that a session reads is a setting of that agent, and no session reads a secret |
+| `make runtime-agents` | One scripted session of each of two agents, at the same time and in the same repository | A1 each session does its work. A2 the commit and the pull request of each session have the GitHub App of its agent, with a signature of GitHub. A3 the stack of each session has the tag of its agent. A4 the session starter gives an agent no session for a use case that is not its own, and does not give the state of a session under the name of a different agent. A5 by the policy simulator of IAM, the execution role of an agent requests a JWT only with its own agent ID and a repository of its own; the execution role of an agent with an identity requests only a JWT without tags, and only with the identity of a session of its own agent runtime. A6 CloudTrail has each agent as the source identity of its events; every signature is a signature with the KMS key of that agent, every setting that a session reads is a setting of that agent, and no session reads a secret |
 | `make runtime-foreign [AGENT=agent-beta]` | Makes a second agent runtime with the image and the execution role of an agent, invokes it with the ID of an existing session of that agent, and deletes it. The default agent is the first agent of the stack | R1 the second agent runtime starts, and its runtime session has the credentials of the execution role of the agent. R2 IAM denies to that runtime session a JWT with the agent ID and the ID of the existing session. R3 by the policy simulator of IAM, the execution role gives the JWT of a session to the agent runtime of the agent, and not to a different agent runtime |
-| `make runtime-trail [RECORD=<file>]` | Changes nothing. Reads the log files of the trail for the session of the newest record of `make runtime-chain`, or of the record `RECORD` of a chain run, an agent run or a run with a hostile task | T1 the trail is logging for all Regions with log file validation, and its data events are the session table, the three functions, and the agent runtimes, the workspace and the gateway of AgentCore. T2 the management events of the session, with the agent as source identity, and the requests of the broker for credentials with the session tags. T3 the data events of the session table for the item of the session: the write of the session starter, the reads and the end of the session by the broker. T4 the invocations of the session starter and of the broker. T5 the requests of the session starter to the agent runtime with the session ID and, for a session of the LLM agent, the requests to the workspace of the microVM that requested a JWT with the session ID |
+| `make runtime-trail [RECORD=<file>]` | Changes nothing. Reads the log files of the trail for the session of the newest record of `make runtime-chain`, or of the record `RECORD` of a chain run, an agent run or a run with a hostile task | T1 the trail is logging for all Regions with log file validation, and its data events are the session table, the three functions, and the agent runtimes, the workspace and the gateway of AgentCore. T2 the management events of the session, with the agent as source identity, and the requests of the broker for credentials with the session tags. T3 the data events of the session table for the item of the session: the write of the session starter, the reads and the end of the session by the broker. T4 the invocations of the session starter and of the broker. T5 the requests of the session starter to the agent runtime with the session ID and, for a session of the LLM agent, the requests to the workspace of the microVM of the session: the role session that requested a JWT with the session ID or, for an agent with an identity, the role session whose events have the identity of the session in `onBehalfOf`. The record counts the events of that role session with and without the identity |
 | `make runtime-issue [USE_CASE=feature-flags]` | Opens an issue with the label `agentfarm` in the repository of a use case (`agentfarm-word-count`, or `agentfarm-feature-flags`) and follows the session that it starts | I1 the workflow ran, and the session table has the issue, who asked, and the hash of the text of the issue. I2 the work ends. I3 the change on the branch of the session, the other files and the workflows not changed, a commit with a signature of GitHub and the GitHub App as author, and the lines `Issue`, `Agent-Id`, `Session-Id` at the end of the commit message and of the pull request. I4 the stack. I5 the session ended itself. I6 CloudTrail has the role session `issue-<number>-run-<run ID>` of the workflow, and the session tags `issue` and `task_sha256` on every request of the broker for credentials |
 | `make runtime-merge PULL=<number> [USE_CASE=feature-flags]` | Changes nothing. Reads the result of a pull request of a session that a person merged | M1 the workflow `agentfarm-deploy` ran for the merge commit, and the agent did not merge. M2 the live stack has the merge commit as its tag and the values of the merged template. M3 the stack of the session and its parameters are not there. M4 CloudTrail has the deployment and the deletion with the deploy role and the role session `merge-<commit>`, and no other role changed the live stack |
+| `make runtime-identity-trial [AGENT=agent-beta]` | IAM agent and workload identity: two sessions of an agent with an identity, four test roles whose trust policies and permissions name the identity of the first session, three second agent runtimes with the execution role of the agent (the template of the system, a second template that gives the same identity, no template), and the log files of the trail. The script deletes what it makes | I1 the session has credentials with the identity and credentials without it. I2 the JWT without tags has the identity, the credentials without the identity get no JWT, and a request with tags is denied. I3 role chaining keeps the identity, and a trust policy with the identity refuses the credentials without it. I4 a different session of the agent gets nothing that names the identity of the first. I5, I6 a second agent runtime with the execution role gets no JWT of the role and no role that names the template. I7 CloudTrail has the identity in the events of the model, the workspace and AWS STS. I8 the gateway and the broker accept the JWT with the identity. I9 a JWT with the identity that a different role requested does not reach the broker. I10 the model and the workspace refuse the credentials without the identity. I11 a second agent runtime with the template of the system gets no identity |
 
 Every check of this table passed against the deployed system in November 2026, with two agents and
 their GitHub Apps, with the private keys of the Apps in AWS KMS, and also with the agent inside a box in
-both modes of the box option (`make runtime-agent` and `make runtime-hostile`).
+both modes of the box option (`make runtime-agent` and `make runtime-hostile`). The checks of
+`make runtime-identity-trial` passed in December 2026, and so did `make runtime-agents`,
+`make runtime-agent AGENT=agent-beta USE_CASE=greeting-service` and `make runtime-trail` with an identity
+for the sessions of `agent-beta`.
 
 A merged pull request of a session changes `main`: the sample defect of `agentfarm-word-count` is then
 corrected, and `make runtime-agent` finds nothing to change. Put the content of
@@ -833,6 +878,51 @@ What these features give together:
   characters that a reader does not see, a word that closes an issue), the text of the agent as plain text
   in a pull request, and the rule that a session reads a complete file.
 
+### A JWT-SVID as the token for the gateway
+
+With IAM agent and workload identity, a session with an identity can request two tokens with
+`GetWebIdentityToken`: a JWT-SVID of the workload identity provider of the account, and a JWT of AWS
+STS in which AWS STS writes the identity. The system uses the second one ("The identity of a runtime
+session"). Sources: [IAM for agents](https://docs.aws.amazon.com/IAM/latest/UserGuide/iam-for-agents.html),
+[condition keys](https://docs.aws.amazon.com/IAM/latest/UserGuide/workload-identity-condition-keys.html),
+[AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agent-workload-identity.html)
+and [AgentCore Gateway](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-setup-workload-identity.html)
+(read on 7 December 2026), and the checks of `make runtime-identity-trial`.
+
+| | JWT-SVID | JWT of AWS STS with the identity (the system) |
+| --- | --- | --- |
+| Issuer | The provider of the account. The gateway of the system has the issuer of AWS STS and refuses a JWT-SVID (HTTP 403). A gateway has one issuer: a JWT-SVID needs a second gateway, or a change of all agents at the same time | AWS STS, as for the JWT with tags. The gateway is not changed |
+| Subject | The identity of the session | The role that requested the JWT. The identity is in the claim `origin_identity` |
+| Other claims | `aud`, `exp`, `iat`, `jti` only. Tags are not possible | The account, the organization, the role, the Region |
+| The role that requested it | Not in the token | `sub` |
+| The template that made the identity | Not in the token | Not in the token. The policy of the execution role allows a JWT only with an identity from the template of the system, and the interceptor and the broker accept only a JWT of the execution role |
+| A JWT with the identity of a session, from a second agent runtime with a second template that gives the same identity, requested through a different role | The broker accepted it as the session (test I9, with the trial) | The interceptor refuses it: `sub` is not the execution role of the agent (test I9) |
+| Median time of a request, in a microVM | 8.0 ms | 9.8 ms. A JWT with tags: 11.7 ms |
+
+The reason is the row before the last one. A JWT-SVID proves that the provider of the account signed an
+identity. It does not say which template made the identity or which role asked for the token, and a
+principal that can make a template under the provider and an agent runtime can give that agent runtime
+the identity of a session of the system. With a JWT of AWS STS the role is in the token, and the policy
+of the role names the template.
+
+The trial stays in the repository. `RUNTIME_IDENTITY_JWT_SVID=true make runtime-deploy` adds a second
+gateway (`agentfarm-runtime-identity-gateway`) whose JWT authorizer has the keys of the provider, lets
+the execution role request a JWT-SVID, and gives the interceptor and the broker the setting `jwt_svid`,
+with which they accept one. `make runtime-identity-trial` then tests both tokens. A deployment without
+the variable removes the gateway and the setting.
+
+That gateway has a template too (`agentfarm-runtime-gateways`), so it has an identity of its own:
+`spiffe://<account>.aws.internal/<Region>/bedrock-agentcore/gateway/<gateway name>/<gateway ID>`. The
+identity names the gateway, not the session of a request. The session of the role of the gateway has it
+when the gateway invokes the broker: the CloudTrail event of the invocation has it in
+`userIdentity.onBehalfOf`, with the role session name `gateway-workload-identity-session`. The broker
+receives the same fields with and without it. AgentCore Gateway can send a JWT-SVID with its identity to
+a target as its credential, for MCP server, OpenAPI, AgentCore Runtime and HTTP targets
+(documentation); for a Lambda target the API refuses it (`Lambda target only supports GATEWAY_IAM_ROLE
+credential provider type`). A gateway gets a template only when it is created. The gateway of the
+system has no template: the role of the gateway and the gateway ID that the broker receives already
+name the gateway.
+
 ## Limits
 - **The trail is in the same account, and no rule records a change.** The trail writes its log files to
   an S3 bucket of the stack, with log file validation. A principal with administrator permissions in
@@ -1042,6 +1132,42 @@ What these features give together:
 - **Error messages of AWS and of GitHub go to the agent.** The broker returns the code and the
   message of an error to the agent. A message can name an ARN and the account. Correction: a fixed
   text for each error code.
+
+- **IAM agent and workload identity is a preview, and one agent of two has an identity.** The service
+  can change. The agent has its own HTTP server, so it gives the header of a request to the AgentCore SDK
+  with two functions of the SDK that have no public name
+  ([agent/workload_identity.py](agent/workload_identity.py)); the image has one exact version of the SDK.
+  `agent-alpha`, whose agent runs inside a box of Strands Box, has no identity and requests a JWT with
+  tags: the SDK inside a box is not tested. The broker and the interceptor accept both forms, each only
+  from its agent. The session of the LLM agent of `agent-beta` with the identity
+  has the use case `greeting-service`, whose repository has no tests:
+  the registry gives `agent-beta` no use case with tests, so no session with an identity has run tests
+  or installed packages in the workspace. Correction: an agent that is a `BedrockAgentCoreApp` or a
+  public function of the SDK; a test of the SDK inside a box; a use case with tests for an agent with
+  an identity.
+- **The microVM keeps credentials without the identity.** Every runtime session has the credentials of
+  the execution role without the identity, and the AgentCore SDK uses them when it gets no credentials
+  with the identity. The policy of the execution role closes the JWT, the model and the workspace to
+  them (test I10). The statements for the image and for the log of the agent runtime have no condition
+  on the identity. Correction: a condition on `sts:RequestContextProviders` in the trust policy of the
+  execution role, which the documentation describes and which is not tested here.
+- **A principal that can make a template can copy an identity.** A principal with
+  `iam:CreateWorkloadIdentityTemplate` and `iam:PassWorkloadIdentityTemplate` for the provider, and
+  with the permission to make an agent runtime with a role, gives that agent runtime the identity of a
+  session of the system (tests I5 and I6). The system is safe from it only because every policy names
+  the template and every check of a JWT names the execution role. A policy of a different owner that
+  names the subject and the issuer only is not. Correction: a service control policy or a permissions
+  boundary that limits who makes a template under the provider, and the template ARN in every policy.
+- **The provider and the templates are not resources of a stack.** AWS CloudFormation has no resource
+  type for them. A script makes them and writes the attestation policy before a deployment; no drift
+  detection sees a later change, only the trail has it. Correction: a custom resource, or the resource
+  types when AWS CloudFormation has them.
+- **The trail has the bearer token of a request to the broker.** The data event of an invocation of the
+  broker has the client context of the invocation in `requestParameters.clientContext`, and the client
+  context has the `Authorization` header that the interceptor returns. The JWT is valid for 300
+  seconds, and the broker accepts it only for an active session. Correction: a decision between the
+  data events of the broker in the trail and a trail without the token; a bucket of the trail that
+  only an audit role reads.
 
 ## License
 

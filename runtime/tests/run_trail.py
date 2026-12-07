@@ -61,7 +61,8 @@ def main() -> int:
     chain = json.loads(source.read_text())
     # A record of a chain run has the session in its first check; a record of an agent run has it at the top.
     session_id = (chain.get("session") or {}).get("session_id") or chain["checks"]["C1"]["detail"]["session_id"]
-    agent_id = config["AgentId"]
+    # The agent of the session: the record of an agent run has it, a record of a chain run is of the first agent.
+    agent_id = (chain.get("session") or {}).get("agent_id") or config["AgentId"]
     uses_workspace = "workspace_run" in source.read_text()   # a session of the LLM agent
     session_start = datetime.datetime.strptime(chain["started"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     started = datetime.datetime.now(datetime.timezone.utc)
@@ -165,9 +166,22 @@ def main() -> int:
     starts = [e for e in agentcore if e["eventName"] == "InvokeAgentRuntime"
               and (e.get("responseElements") or {}).get("runtimeSessionId") == session_id]
     # The microVM of the session: the role session of the execution role that requested a JWT with the session ID.
+    # For an agent runtime with an identity (IAM agent and workload identity): the role session whose events have
+    # the identity of the runtime session in `userIdentity.onBehalfOf`. The event `AssumeRole` of AgentCore for
+    # the credentials with the identity has the identity too, and no role session: it is not of the microVM.
     microvms = sorted({e["userIdentity"].get("arn", "") for e in events if e["eventName"] == "GetWebIdentityToken" and any(
-        tag.get("key") == "session_id" and tag.get("value") == session_id for tag in (e.get("requestParameters") or {}).get("tags") or [])})
+        tag.get("key") == "session_id" and tag.get("value") == session_id for tag in (e.get("requestParameters") or {}).get("tags") or [])}
+        | {e["userIdentity"].get("arn", "") for e in events
+           if e["userIdentity"].get("arn")
+           and ((e["userIdentity"].get("onBehalfOf") or {}).get("subject") or "").endswith(f"/{session_id}")})
     workspace = [e for e in agentcore if "CodeInterpreter" in e["eventName"] and e["userIdentity"].get("arn") in microvms]
+    # The events of that role session, by the identity of the runtime session in `userIdentity.onBehalfOf`.
+    with_identity, without_identity = {}, {}
+    for e in events:
+        if e["userIdentity"].get("arn") in microvms:
+            subject = (e["userIdentity"].get("onBehalfOf") or {}).get("subject") or ""
+            counts = with_identity if subject.endswith(f"/{session_id}") else without_identity
+            counts[e["eventName"]] = counts.get(e["eventName"], 0) + 1
     workspace_names = {}
     for e in workspace:
         workspace_names[e["eventName"]] = workspace_names.get(e["eventName"], 0) + 1
@@ -181,6 +195,8 @@ def main() -> int:
            "who sent them": sorted({principal(e) for e in starts}),
            "session of the LLM agent": uses_workspace, "microVM of the session": [arn.rsplit("/", 1)[-1] for arn in microvms],
            "requests of that microVM to the workspace": workspace_names,
+           "events of that microVM with the identity of the session (onBehalfOf)": with_identity,
+           "events of that microVM without the identity of the session": without_identity,
            "requests to the gateway in the log files": sum(1 for e in agentcore if e["eventName"] == "InvokeGateway")})
 
     digests = s3.list_objects_v2(Bucket=bucket, Prefix=f"AWSLogs/{account}/CloudTrail-Digest/", MaxKeys=5).get("KeyCount", 0)

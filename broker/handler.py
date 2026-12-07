@@ -32,7 +32,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 import github
-from identity import ACCOUNT, AWS, CONFIG, REGION, Rejected, session_key, unverified_ids, verified_identity
+from identity import ACCOUNT, AWS, CONFIG, REGION, REPOSITORIES, Rejected, session_key, unverified_ids, verified_identity
 
 AGENT_ROLE_ARN = CONFIG["agent_role_arn"]
 STACK_PREFIX = CONFIG["stack_prefix"]
@@ -114,6 +114,16 @@ def check_active(identity: dict) -> dict:
         raise Rejected("the session ended")
     if "expires_at" in item and time.time() >= int(item["expires_at"]["N"]):
         raise Rejected("the session expired")
+    if "agent_runtime_id" in identity:
+        # A JWT with the identity of a runtime session. The identity has the ID of the agent runtime: it must be the
+        # agent runtime where the session starter started the session. The JWT has no repository: the session
+        # works on the repository of the table.
+        if item.get("agent_runtime_id", {}).get("S") != identity["agent_runtime_id"]:
+            raise Rejected("the agent runtime of the token is not the agent runtime of the session")
+        if item.get("repository", {}).get("S") not in REPOSITORIES:
+            raise Rejected("the session table has no repository for the session")
+        identity["repository"] = item["repository"]["S"]
+        return item
     # IAM allows a JWT with every repository of the agent. A session works on one repository: the repository
     # that the session table has for it.
     if "repository" in item and item["repository"].get("S") != identity["repository"]:
@@ -483,11 +493,14 @@ def handler(event, context):
         _log("rejected", tool, request_id, reason=str(rejected), **unverified_ids(token))
         return {"error": "rejected", "reason": str(rejected)}
     del identity["jti"], identity["exp"]
+    # The kind of the token, for the log. A token with the identity of the session names its agent runtime.
+    token_kind = identity.pop("token", "JWT with tags")
+    identity.pop("agent_runtime_id", None)
     identity.update(facts)   # not claims of the JWT: values of the session table, for the texts and the session tags
 
     if tool == "end_session":   # no AWS action of the session: no credentials of the agent role
         result = end_session(identity)
-        _log("accepted", tool, request_id, outcome="done", reason="the session ended its work", **identity)
+        _log("accepted", tool, request_id, outcome="done", reason="the session ended its work", token=token_kind, **identity)
         return {**identity, **result}
 
     # Temporary credentials for this tool request only, one set for each purpose that the tool needs.
@@ -512,8 +525,11 @@ def handler(event, context):
         result = {"error": "github_error", "code": error.status, "reason": error.message}
     outcome = result.get("error", "done")
     _log("accepted", tool, request_id, outcome=outcome,
-         reason=result.get("reason", "the JWT is valid, the role of the agent requested it, the session is active"),
-         **identity, stack_name=stack_name, credentials_for=purposes, **policy_size,
+         reason=result.get("reason", "the JWT-SVID is valid, its subject is the session of the agent runtime, the session is active"
+                           if token_kind == "JWT-SVID" else
+                           "the JWT is valid, the role of the agent requested it, the session is active"),
+         # The names of what the gateway gave to the function beside the arguments of the tool: no values.
+         token=token_kind, context_keys=sorted(custom), **identity, stack_name=stack_name, credentials_for=purposes, **policy_size,
          **({"github_app_key": app_keys[0]} if app_keys else {}),
          **{k: result[k] for k in ("commit_id", "pull_request_id", "branch") if k in result})
     return {**identity, "stack_name": stack_name, **result}

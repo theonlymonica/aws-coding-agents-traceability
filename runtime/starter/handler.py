@@ -188,6 +188,9 @@ def handler(event, context):
         ExpressionAttributeNames={"#session": "session"},
         Item={**key, **{name: {"S": value} for name, value in session.items()},
               "requested_by": {"S": requested_by or "(not given)"}, "state": {"S": "active"},
+              # The agent runtime where the session runs. The identity in the JWT of a session names it (IAM agent
+              # and workload identity): the broker compares.
+              "agent_runtime_id": {"S": AGENT_RUNTIMES[agent_id].rsplit("/", 1)[-1]},
               "task_sha256": {"S": task_sha256}, "task_hidden_characters": {"N": str(hidden_characters)},
               **({"issue_number": {"N": str(issue["number"])}, "issue_url": {"S": issue["url"] or "(not given)"}}
                  if issue else {}),

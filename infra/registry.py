@@ -18,3 +18,8 @@ AGENTS = {
 # reads no secret. An agent that leaves the list keeps its KMS key: the stack does not delete a key with the
 # private key of an App. An agent that is not in the list needs a secret with the IDs and the private key.
 KMS_APP_KEY_AGENTS: list[str] = ["agent-alpha", "agent-beta"]
+
+# The agents whose agent runtime has an identity of IAM agent and workload identity (preview): one identity for
+# each runtime session, from the template of the system (infra/workload_identity.py). AgentCore Runtime sets a
+# template only when it makes an agent runtime: an agent that enters or leaves this list gets a new agent runtime.
+WORKLOAD_IDENTITY_AGENTS: list[str] = ["agent-beta"]
