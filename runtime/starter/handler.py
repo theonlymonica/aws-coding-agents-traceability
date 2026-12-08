@@ -178,7 +178,7 @@ def handler(event, context):
     # keep it: a later change of the issue can be compared with it.
     task_sha256 = hashlib.sha256(task.encode()).hexdigest()
 
-    # The session ID is a value of this function, not of the caller: one session, one ID, one time.
+    # The session ID is a value of this function, not of the request: one session, one ID, one time.
     session_id = str(uuid.uuid4())
     now = int(time.time())
     session = {"agent_id": agent_id, "session_id": session_id, "repository": repository, "use_case": use_case}
